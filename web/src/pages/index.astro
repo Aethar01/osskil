@@ -155,7 +155,7 @@ cd osskil &amp;&amp; ./scripts/bundle.sh --install</code></pre>
 
   <script>
     type Step = {
-      mode: "fresh" | "append" | "replace" | "select";
+      mode: "fresh" | "append" | "replace" | "select" | "select-rewrite";
       text?: string;
       state: "listening" | "transcribing" | "rewrite" | "idle";
       key: string;
@@ -180,11 +180,11 @@ cd osskil &amp;&amp; ./scripts/bundle.sh --install</code></pre>
         { mode: "replace", text: "Um, can you send me the, uh, Q3 deck before Friday?", state: "transcribing", key: "Cleaning up…", delay: 800 },
         { mode: "replace", text: "Can you send me the Q3 deck before Friday?", state: "idle", key: "Done", delay: 3200 },
       ],
-      // 2: Selection rewrite (shows unhighlighted text -> smooth selection highlight -> purple rewrite -> result)
+      // 2: Selection rewrite (plain text -> I-beam sweeps selection -> purple rewrite -> result)
       [
-        { mode: "fresh", text: "Could you possibly let me know whenever you get a chance?", state: "idle", key: "Existing text", delay: 1100 },
-        { mode: "select", state: "rewrite", key: "Highlighted · Hold Right ⌥ · \"make this shorter\"", delay: 1850 },
-        { mode: "select", state: "transcribing", key: "Rewriting…", delay: 850 },
+        { mode: "fresh", text: "Could you possibly let me know whenever you get a chance?", state: "idle", key: "Existing text", delay: 900 },
+        { mode: "select", state: "rewrite", key: "Selected · Hold Right ⌥ · \"make this shorter\"", delay: 2050 },
+        { mode: "select-rewrite", state: "transcribing", key: "Rewriting…", delay: 850 },
         { mode: "replace", text: "Let me know when you can.", state: "idle", key: "Done", delay: 3200 },
       ],
     ];
@@ -230,15 +230,34 @@ cd osskil &amp;&amp; ./scripts/bundle.sh --install</code></pre>
         keycap.textContent = key;
       };
 
+      const ibeamSVG = `<svg class="demo-ibeam" viewBox="0 0 12 22" fill="none" aria-hidden="true">
+        <path d="M2.5 2H9.5M2.5 20H9.5M6 2V20" stroke="#0a0b0e" stroke-width="3.2" stroke-linecap="round"/>
+        <path d="M2.5 2H9.5M2.5 20H9.5M6 2V20" stroke="#ffffff" stroke-width="1.4" stroke-linecap="round"/>
+      </svg>`;
+
       const crossFadeTo = (text: string, selectable: boolean) => {
         window.clearTimeout(fadeTimer);
         textWrap.classList.add("is-fading");
         fadeTimer = window.setTimeout(() => {
           out.innerHTML = "";
-          const span = document.createElement("span");
-          span.className = selectable ? "demo-selection" : "demo-word";
-          span.textContent = text;
-          out.appendChild(span);
+          if (selectable) {
+            const wrap = document.createElement("span");
+            wrap.className = "demo-selection";
+            const bg = document.createElement("span");
+            bg.className = "demo-selection-bg";
+            const label = document.createElement("span");
+            label.className = "demo-selection-label";
+            label.textContent = text;
+            wrap.appendChild(bg);
+            wrap.appendChild(label);
+            wrap.insertAdjacentHTML("beforeend", ibeamSVG);
+            out.appendChild(wrap);
+          } else {
+            const span = document.createElement("span");
+            span.className = "demo-word";
+            span.textContent = text;
+            out.appendChild(span);
+          }
           textWrap.classList.remove("is-fading");
         }, 260);
       };
@@ -261,8 +280,18 @@ cd osskil &amp;&amp; ./scripts/bundle.sh --install</code></pre>
           out.appendChild(span);
         } else if (step.mode === "select") {
           caret.style.opacity = "0";
-          const sel = out.querySelector(".demo-selection");
-          if (sel) sel.classList.add("is-selected");
+          const sel = out.querySelector<HTMLElement>(".demo-selection");
+          if (sel) {
+            sel.classList.add("is-cursor-ready");
+            window.requestAnimationFrame(() => {
+              sel.getBoundingClientRect();
+              sel.classList.add("is-selected");
+            });
+          }
+        } else if (step.mode === "select-rewrite") {
+          caret.style.opacity = "0";
+          const sel = out.querySelector<HTMLElement>(".demo-selection");
+          if (sel) sel.classList.add("is-cursor-hidden");
         } else if (step.mode === "replace") {
           caret.style.opacity = "1";
           if (out.textContent !== step.text) {

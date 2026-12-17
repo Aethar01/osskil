@@ -299,15 +299,58 @@ a {
 }
 
 .demo-selection {
+  position: relative;
+  display: inline-block;
   border-radius: 4px;
   padding: 1px 4px;
   margin: 0 -4px;
-  background: transparent;
-  transition: background 0.35s ease;
 }
 
-.demo-selection.is-selected {
-  background: rgba(184, 122, 242, 0.24);
+.demo-selection-bg {
+  position: absolute;
+  inset: 0;
+  border-radius: 4px;
+  background: rgba(184, 122, 242, 0.25);
+  transform-origin: left center;
+  transform: scaleX(0);
+  transition: transform 0.58s cubic-bezier(0.22, 1, 0.36, 1);
+  pointer-events: none;
+}
+
+.demo-selection-label {
+  position: relative;
+  z-index: 1;
+}
+
+.demo-ibeam {
+  position: absolute;
+  top: 50%;
+  left: 0%;
+  width: 12px;
+  height: 22px;
+  transform: translate(-50%, -50%);
+  opacity: 0;
+  z-index: 2;
+  pointer-events: none;
+  filter: drop-shadow(0 1px 3px rgba(0, 0, 0, 0.75));
+  transition: left 0.58s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.18s ease;
+}
+
+.demo-selection.is-cursor-ready .demo-ibeam {
+  opacity: 1;
+}
+
+.demo-selection.is-selected .demo-selection-bg {
+  transform: scaleX(1);
+}
+
+.demo-selection.is-selected .demo-ibeam {
+  left: 100%;
+  opacity: 1;
+}
+
+.demo-selection.is-cursor-hidden .demo-ibeam {
+  opacity: 0;
 }
 
 .demo-caret {
