@@ -61,6 +61,7 @@ public final class DictationController: ObservableObject {
     private let hotkeyMonitor: HotkeyMonitor
     private let pillController = PillPanelController()
     private var deviceWatcher: AudioDeviceWatcher?
+    private var wakeObserver: NSObjectProtocol?
 
     private var stateMachine = HoldKeyStateMachine()
     private var stabilizer = LiveStreamStabilizer()
@@ -100,6 +101,7 @@ public final class DictationController: ObservableObject {
         refreshPermissions()
         prewarmRecorder()
         startDeviceWatcher()
+        startWakeWatcher()
         startHotkeyMonitorIfTrusted()
         startPermissionWatcher()
         reloadModel(announceWhenReady: true)
@@ -257,6 +259,29 @@ public final class DictationController: ObservableObject {
             if self.phase == .idle {
                 self.recorder.invalidatePreparedSession()
                 self.prewarmRecorder()
+            }
+        }
+    }
+
+    private func startWakeWatcher() {
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                // Give macOS audio and HID subsystems a moment to settle after wake.
+                try? await Task.sleep(for: .milliseconds(800))
+                guard let self else { return }
+                self.refreshPermissions()
+                if self.accessibilityTrusted {
+                    self.hotkeyActive = self.hotkeyMonitor.restart()
+                }
+                self.refreshDevices()
+                if self.phase == .idle {
+                    self.recorder.invalidatePreparedSession()
+                    self.prewarmRecorder()
+                }
             }
         }
     }

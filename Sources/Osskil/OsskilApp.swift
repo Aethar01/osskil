@@ -9,6 +9,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApplication.shared.setActivationPolicy(.accessory)
+        installStandardMainMenu()
         DispatchQueue.main.async { [weak self] in
             self?.onLaunchComplete?()
         }
@@ -17,6 +18,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         onReopen?()
         return true
+    }
+
+    /// Registers a minimal Edit + Window menu so standard shortcuts (⌘C, ⌘V, ⌘A, ⌘Z, ⌘W, ⌘Q)
+    /// work reliably inside Settings text fields for an accessory (`LSUIElement`) app.
+    private func installStandardMainMenu() {
+        let mainMenu = NSMenu()
+
+        let appItem = NSMenuItem()
+        let appMenu = NSMenu(title: "Osskil")
+        appMenu.addItem(withTitle: "Quit Osskil", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appItem.submenu = appMenu
+        mainMenu.addItem(appItem)
+
+        let editItem = NSMenuItem()
+        let editMenu = NSMenu(title: "Edit")
+        editMenu.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+        let redoItem = NSMenuItem(title: "Redo", action: Selector(("redo:")), keyEquivalent: "Z")
+        redoItem.keyEquivalentModifierMask = [.command, .shift]
+        editMenu.addItem(redoItem)
+        editMenu.addItem(.separator())
+        editMenu.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editItem.submenu = editMenu
+        mainMenu.addItem(editItem)
+
+        let windowItem = NSMenuItem()
+        let windowMenu = NSMenu(title: "Window")
+        windowMenu.addItem(withTitle: "Close", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        windowMenu.addItem(withTitle: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        windowItem.submenu = windowMenu
+        mainMenu.addItem(windowItem)
+
+        NSApplication.shared.mainMenu = mainMenu
     }
 }
 
@@ -55,23 +91,22 @@ struct OsskilApp: App {
                 settingsWindow.show(controller: controller, tab: tab)
             }
         } label: {
-            Image(systemName: menuBarSymbolName)
-                .symbolRenderingMode(.hierarchical)
+            Image(nsImage: MenuBarIconRenderer.image(for: menuBarVariant))
         }
         .menuBarExtraStyle(.window)
     }
 
-    private var menuBarSymbolName: String {
+    private var menuBarVariant: MenuBarIconRenderer.Variant {
         switch controller.phase {
         case .recording:
-            return "waveform.circle.fill"
+            return .recording
         case .transcribing:
-            return "ellipsis.circle.fill"
+            return .transcribing
         case .idle:
-            if !controller.accessibilityTrusted || !controller.modelState.isReady {
-                return "mic.badge.exclamationmark"
+            if !controller.accessibilityTrusted || !controller.microphoneAuthorized || !controller.modelState.isReady {
+                return .warning
             }
-            return "mic.fill"
+            return .idle
         }
     }
 }

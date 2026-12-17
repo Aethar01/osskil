@@ -723,10 +723,12 @@ private struct ModelsPage: View {
             }
 
             ScrollView {
+                let hasAnyLocalModel = WhisperModelSpec.catalog.contains { ModelManager.localPath(for: $0) != nil }
                 LazyVStack(spacing: 8) {
                     ForEach(WhisperModelSpec.catalog) { spec in
                         let localPath = ModelManager.localPath(for: spec)
                         let selected = URL(fileURLWithPath: settings.modelPath).lastPathComponent == spec.filename
+                        let isRecommendedFirstRun = !hasAnyLocalModel && spec.id == "parakeet-tdt-0.6b-v3-q8_0"
                         let isActive = {
                             if case .ready(let loadedName, _) = controller.modelState {
                                 return loadedName == spec.filename
@@ -744,6 +746,9 @@ private struct ModelsPage: View {
                                         text: spec.engine == .parakeet ? "Parakeet" : "Whisper",
                                         color: spec.engine == .parakeet ? OsskilTheme.violet : OsskilTheme.sky
                                     )
+                                    if isRecommendedFirstRun {
+                                        StatusPillBadge(text: "Recommended", color: OsskilTheme.mint)
+                                    }
                                 }
                                 Text(spec.sizeDescription)
                                     .font(.caption2)
@@ -780,6 +785,16 @@ private struct ModelsPage: View {
                                         .buttonStyle(.bordered)
                                         .controlSize(.small)
                                 }
+                            } else if isRecommendedFirstRun {
+                                Button("Download") {
+                                    modelManager.download(spec) { result in
+                                        if case .success(let url) = result {
+                                            settings.modelPath = url.path
+                                        }
+                                    }
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
                             } else {
                                 Button("Download") {
                                     modelManager.download(spec) { result in
@@ -796,13 +811,13 @@ private struct ModelsPage: View {
                         .padding(.vertical, 11)
                         .background(
                             RoundedRectangle(cornerRadius: 11, style: .continuous)
-                                .fill(Color(nsColor: .controlBackgroundColor).opacity(isActive ? 0.95 : 0.65))
+                                .fill(Color(nsColor: .controlBackgroundColor).opacity((isActive || isRecommendedFirstRun) ? 0.95 : 0.65))
                         )
                         .overlay(
                             RoundedRectangle(cornerRadius: 11, style: .continuous)
                                 .strokeBorder(
-                                    isActive ? OsskilTheme.mint.opacity(0.45) : Color.primary.opacity(0.08),
-                                    lineWidth: isActive ? 1.25 : 1
+                                    (isActive || isRecommendedFirstRun) ? OsskilTheme.mint.opacity(0.45) : Color.primary.opacity(0.08),
+                                    lineWidth: (isActive || isRecommendedFirstRun) ? 1.25 : 1
                                 )
                         )
                     }

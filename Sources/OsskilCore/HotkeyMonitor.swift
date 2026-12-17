@@ -125,6 +125,12 @@ public final class HotkeyMonitor {
         }
     }
 
+    @discardableResult
+    public func restart() -> Bool {
+        stop()
+        return start()
+    }
+
     /// Returns `true` if the event should be swallowed.
     private func handleEvent(
         type: CGEventType,
