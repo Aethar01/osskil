@@ -188,10 +188,12 @@ struct SettingsView: View {
         case .dictionary:
             let count = vocabulary.entries.count + snippets.snippets.count
             return count == 0 ? nil : "\(count)"
+        case .models:
+            if case .missing = controller.modelState { return "!" }
+            if case .failed = controller.modelState { return "!" }
+            return nil
         case .history:
             return history.records.isEmpty ? nil : "\(history.records.count)"
-        case .models:
-            return nil
         }
     }
 
@@ -199,7 +201,7 @@ struct SettingsView: View {
     private var detailPane: some View {
         switch nav.selectedTab {
         case .general:
-            GeneralPage(controller: controller, settings: settings)
+            GeneralPage(controller: controller, settings: settings, nav: nav)
         case .dictionary:
             DictionaryPage(settings: settings, vocabulary: vocabulary, snippets: snippets)
         case .models:
@@ -266,6 +268,12 @@ private struct SidebarItemButton: View {
 private struct GeneralPage: View {
     @ObservedObject var controller: DictationController
     @ObservedObject var settings: SettingsStore
+    @ObservedObject var nav: SettingsNavigationState
+
+    private var isModelMissing: Bool {
+        if case .missing = controller.modelState { return true }
+        return false
+    }
 
     var body: some View {
         ScrollView {
@@ -273,7 +281,7 @@ private struct GeneralPage: View {
                 Text("General")
                     .font(.title2.weight(.semibold))
 
-                if !controller.accessibilityTrusted || !controller.microphoneAuthorized {
+                if !controller.accessibilityTrusted || !controller.microphoneAuthorized || isModelMissing {
                     SettingsCard {
                         if !controller.accessibilityTrusted {
                             permissionRow(title: "Accessibility", button: "Open Settings") {
@@ -281,7 +289,7 @@ private struct GeneralPage: View {
                                 Permissions.openAccessibilitySettings()
                             }
                         }
-                        if !controller.accessibilityTrusted && !controller.microphoneAuthorized {
+                        if !controller.accessibilityTrusted && (!controller.microphoneAuthorized || isModelMissing) {
                             CardDivider()
                         }
                         if !controller.microphoneAuthorized {
@@ -294,6 +302,14 @@ private struct GeneralPage: View {
                                 } else {
                                     Permissions.openMicrophoneSettings()
                                 }
+                            }
+                        }
+                        if !controller.microphoneAuthorized && isModelMissing {
+                            CardDivider()
+                        }
+                        if isModelMissing {
+                            permissionRow(title: "Speech model", button: "Download") {
+                                nav.selectedTab = .models
                             }
                         }
                     }

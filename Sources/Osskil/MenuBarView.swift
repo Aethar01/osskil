@@ -32,29 +32,20 @@ struct MenuBarView: View {
             .padding(.bottom, 12)
 
             if !controller.accessibilityTrusted || !controller.microphoneAuthorized {
-                HStack(spacing: 8) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(OsskilTheme.amber)
-                        .font(.caption)
-                    Text(!controller.accessibilityTrusted ? "Accessibility needed" : "Microphone needed")
-                        .font(.caption)
-                    Spacer()
-                    Button("Fix") { openSettings(.general) }
-                        .buttonStyle(.bordered)
-                        .controlSize(.mini)
+                setupBanner(
+                    text: !controller.accessibilityTrusted ? "Accessibility needed" : "Microphone needed",
+                    button: "Fix"
+                ) {
+                    openSettings(.general)
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 7)
-                .background(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(OsskilTheme.amber.opacity(0.12))
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .strokeBorder(OsskilTheme.amber.opacity(0.28), lineWidth: 0.75)
-                )
-                .padding(.horizontal, 12)
-                .padding(.bottom, 10)
+            } else if case .missing = controller.modelState {
+                setupBanner(text: "No model installed", button: "Download") {
+                    openSettings(.models)
+                }
+            } else if case .failed = controller.modelState {
+                setupBanner(text: "Model failed to load", button: "Models") {
+                    openSettings(.models)
+                }
             }
 
             HStack(spacing: 8) {
@@ -174,6 +165,32 @@ struct MenuBarView: View {
             controller.refreshDevices()
             controller.refreshPermissions()
         }
+    }
+
+    private func setupBanner(text: String, button: String, action: @escaping () -> Void) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(OsskilTheme.amber)
+                .font(.caption)
+            Text(text)
+                .font(.caption)
+            Spacer()
+            Button(button, action: action)
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(OsskilTheme.amber.opacity(0.12))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(OsskilTheme.amber.opacity(0.28), lineWidth: 0.75)
+        )
+        .padding(.horizontal, 12)
+        .padding(.bottom, 10)
     }
 
     private var activeEngineLabel: String {
