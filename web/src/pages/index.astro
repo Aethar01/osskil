@@ -80,16 +80,10 @@ const features = [
           </div>
 
           <div class="demo-window">
-            <div class="demo-bar">
-              <div class="traffic-lights" aria-hidden="true">
-                <span></span><span></span><span></span>
-              </div>
-              <span class="demo-keycap" id="demo-keycap" data-state="idle">Hold Right ⌥</span>
-            </div>
             <div class="demo-text" id="demo-text">
-              <span id="demo-output">Let's meet Wednesday at 3.</span><span class="demo-caret" id="demo-caret"></span>
+              <span><span id="demo-output">Let's meet Wednesday at 3.</span><span class="demo-caret" id="demo-caret"></span></span>
             </div>
-            <div class="demo-pill-row">
+            <div class="demo-status-row">
               <div class="pill" id="demo-pill" data-state="idle" aria-label="Waveform status">
                 <span class="pill-bar"></span>
                 <span class="pill-bar"></span>
@@ -99,6 +93,7 @@ const features = [
                 <span class="pill-bar"></span>
                 <span class="pill-bar"></span>
               </div>
+              <span class="demo-caption" id="demo-keycap" data-state="idle">Hold Right ⌥</span>
             </div>
           </div>
         </div>
@@ -222,7 +217,7 @@ cd osskil &amp;&amp; ./scripts/bundle.sh --install</code></pre>
           key: "Existing text",
           delay: 950,
         },
-        { mode: "select", state: "rewrite", key: "Selected · Hold Right ⌥ · \"make this shorter\"", delay: 2050 },
+        { mode: "select", state: "rewrite", key: "Say \"make this shorter\"", delay: 2050 },
         { mode: "select-rewrite", state: "transcribing", key: "Rewriting…", delay: 750 },
         {
           mode: "morph",

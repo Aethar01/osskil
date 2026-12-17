@@ -226,72 +226,55 @@ a {
 .demo-window {
   background: var(--surface);
   border: 1px solid var(--border);
-  border-radius: 14px;
-  padding: 16px 20px 24px;
-  text-align: left;
+  border-radius: 16px;
+  padding: 28px 28px 24px;
+  text-align: center;
   box-shadow: 0 24px 64px rgba(0, 0, 0, 0.45);
-}
-
-.demo-bar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  margin-bottom: 18px;
-}
-
-.traffic-lights {
-  display: flex;
-  gap: 7px;
-}
-
-.traffic-lights span {
-  width: 10px;
-  height: 10px;
-  border-radius: 50%;
-  background: rgba(255, 255, 255, 0.14);
-}
-
-.demo-keycap {
-  font-size: 11.5px;
-  color: var(--muted);
-  padding: 3px 9px;
-  border-radius: 6px;
-  background: rgba(255, 255, 255, 0.05);
-  border: 1px solid var(--border);
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  transition: color 0.25s ease, border-color 0.25s ease, background 0.25s ease;
-}
-
-.demo-keycap[data-state="listening"] {
-  color: #f4a4ac;
-  border-color: rgba(238, 109, 122, 0.3);
-  background: rgba(238, 109, 122, 0.08);
-}
-
-.demo-keycap[data-state="rewrite"] {
-  color: #d6b4fb;
-  border-color: rgba(184, 122, 242, 0.32);
-  background: rgba(184, 122, 242, 0.1);
-}
-
-.demo-keycap[data-state="transcribing"] {
-  color: #a4c9ec;
-  border-color: rgba(112, 168, 220, 0.3);
-  background: rgba(112, 168, 220, 0.08);
 }
 
 .demo-text {
   position: relative;
-  min-height: 60px;
-  font-size: 17px;
-  line-height: 1.5;
+  min-height: 54px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 19px;
+  line-height: 1.45;
   color: var(--text);
-  letter-spacing: -0.01em;
+  letter-spacing: -0.015em;
   transition: opacity 0.28s ease;
 }
 
 .demo-text.is-fading {
   opacity: 0;
+}
+
+.demo-status-row {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  margin-top: 20px;
+}
+
+.demo-caption {
+  min-height: 18px;
+  font-size: 12px;
+  color: var(--muted);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  transition: color 0.25s ease;
+}
+
+.demo-caption[data-state="listening"] {
+  color: #f4a4ac;
+}
+
+.demo-caption[data-state="rewrite"] {
+  color: #d6b4fb;
+}
+
+.demo-caption[data-state="transcribing"] {
+  color: #a4c9ec;
 }
 
 .demo-word {
@@ -387,12 +370,6 @@ a {
   vertical-align: -0.18em;
   margin-left: 2px;
   animation: blink 1s step-end infinite;
-}
-
-.demo-pill-row {
-  display: flex;
-  justify-content: center;
-  margin-top: 18px;
 }
 
 .pill {

@@ -217,7 +217,7 @@ public final class TextInjector {
     private func typeUnicode(_ text: String) {
         typingTask?.cancel()
         typingTask = Task { @MainActor in
-            guard let source = CGEventSource(stateID: .combinedSessionState) else { return }
+            guard let source = CGEventSource(stateID: .privateState) else { return }
             source.userData = Self.syntheticEventTag
             await postUnicodeText(text, source: source)
         }
@@ -236,6 +236,8 @@ public final class TextInjector {
                 var chunk = Array(units[offset..<end])
                 if let keyDown = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true),
                    let keyUp = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false) {
+                    keyDown.flags = []
+                    keyUp.flags = []
                     keyDown.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: &chunk)
                     keyUp.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: &chunk)
                     keyDown.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventTag)
@@ -253,6 +255,8 @@ public final class TextInjector {
                 let returnKey = CGKeyCode(kVK_Return)
                 if let keyDown = CGEvent(keyboardEventSource: source, virtualKey: returnKey, keyDown: true),
                    let keyUp = CGEvent(keyboardEventSource: source, virtualKey: returnKey, keyDown: false) {
+                    keyDown.flags = []
+                    keyUp.flags = []
                     keyDown.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventTag)
                     keyUp.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventTag)
                     keyDown.post(tap: .cghidEventTap)
@@ -300,11 +304,13 @@ public final class TextInjector {
 
     /// Applies a minimal live-streaming diff (`oldText` -> `newText`) directly via
     /// synthetic Backspace + Unicode key events (zero clipboard touches).
+    /// Uses `.privateState` and explicitly clears `flags = []` so physically held
+    /// push-to-talk modifiers (e.g. Right Option) never leak into synthetic events.
     public func applyLiveDiff(from oldText: String, to newText: String) async {
         let diff = LiveTextDiff.compute(from: oldText, to: newText)
         guard !diff.isEmpty else { return }
 
-        guard let source = CGEventSource(stateID: .combinedSessionState) else { return }
+        guard let source = CGEventSource(stateID: .privateState) else { return }
         source.userData = Self.syntheticEventTag
 
         if diff.deleteCount > 0 {
@@ -312,6 +318,8 @@ public final class TextInjector {
             for i in 0..<diff.deleteCount {
                 if let keyDown = CGEvent(keyboardEventSource: source, virtualKey: deleteKey, keyDown: true),
                    let keyUp = CGEvent(keyboardEventSource: source, virtualKey: deleteKey, keyDown: false) {
+                    keyDown.flags = []
+                    keyUp.flags = []
                     keyDown.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventTag)
                     keyUp.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventTag)
                     keyDown.post(tap: .cghidEventTap)
@@ -334,7 +342,7 @@ public final class TextInjector {
 
     /// Sends `⌘Z` to undo the last dictation insertion (used by the "scratch that" voice command).
     public func sendUndo() {
-        guard let source = CGEventSource(stateID: .combinedSessionState) else { return }
+        guard let source = CGEventSource(stateID: .privateState) else { return }
         source.userData = Self.syntheticEventTag
 
         let zKey = CGKeyCode(kVK_ANSI_Z)
@@ -350,7 +358,7 @@ public final class TextInjector {
     }
 
     private func postCommandV() {
-        guard let source = CGEventSource(stateID: .combinedSessionState) else { return }
+        guard let source = CGEventSource(stateID: .privateState) else { return }
         source.userData = Self.syntheticEventTag
 
         let vKey = CGKeyCode(kVK_ANSI_V)

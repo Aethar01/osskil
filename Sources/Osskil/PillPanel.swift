@@ -1,6 +1,13 @@
 import AppKit
 import SwiftUI
 
+/// Strictly non-activating overlay panel that can never become key or main,
+/// preventing focus theft or tiling window manager churn when shown.
+private final class NonActivatingPanel: NSPanel {
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+}
+
 @MainActor
 final class PillModel: ObservableObject {
     @Published var mode: PillMode = .hidden
@@ -58,12 +65,14 @@ final class PillPanelController {
             return existing
         }
 
-        let panel = NSPanel(
+        let panel = NonActivatingPanel(
             contentRect: NSRect(x: 0, y: 0, width: 76, height: 28),
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
         )
+        panel.isFloatingPanel = true
+        panel.becomesKeyOnlyIfNeeded = true
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = true
