@@ -6,30 +6,11 @@ const RELEASES = `${REPO}/releases/latest`;
 const DIRECT_DMG = `${REPO}/releases/latest/download/Osskil-arm64.dmg`;
 
 const features = [
-  {
-    title: "Real-time streaming",
-    body: "Words appear and refine live at your cursor as you speak using minimal prefix diffs, with zero clipboard clutter.",
-  },
-  {
-    title: "Parakeet & Whisper on Metal",
-    body: "Runs NVIDIA Parakeet TDT v3 and Whisper models in-process on Apple Silicon GPU with automatic silence trimming.",
-  },
-  {
-    title: "Dictionary & auto-learn",
-    body: "Fix a misheard name or term right after dictating and Osskil learns the spelling automatically across your apps.",
-  },
-  {
-    title: "On-device cleanup & rewrite",
-    body: "Strips filler words and resolves self-corrections locally. Highlight text and hold your talk key to rewrite it in place.",
-  },
-  {
-    title: "Private by default",
-    body: "Audio never leaves your Mac. No accounts, no API keys, no telemetry, and no background cloud server.",
-  },
-  {
-    title: "Native macOS details",
-    body: "Hold Right Option without breaking modifier chords, pin your built-in mic to avoid Bluetooth headset mode, and undo with \"scratch that\".",
-  },
+  "Real-time streaming",
+  "Parakeet & Whisper on Metal",
+  "Dictionary & auto-learn",
+  "On-device cleanup & rewrite",
+  "Private",
 ];
 ---
 
@@ -101,12 +82,9 @@ const features = [
 
       <section class="section" id="features">
         <h2 class="section-title">Built for daily dictation</h2>
-        <div class="grid">
-          {features.map((f) => (
-            <article class="card">
-              <h3>{f.title}</h3>
-              <p>{f.body}</p>
-            </article>
+        <div class="feature-list">
+          {features.map((title) => (
+            <div class="feature-chip">{title}</div>
           ))}
         </div>
       </section>
