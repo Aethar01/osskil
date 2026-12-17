@@ -206,12 +206,36 @@ cd osskil &amp;&amp; ./scripts/bundle.sh --install</code></pre>
           delay: 3400,
         },
       ],
-      // 2: Selection rewrite (plain text -> I-beam sweeps selection -> purple rewrite -> result)
+      // 2: Selection rewrite (plain text -> I-beam sweeps selection -> purple rewrite -> FLIP morph)
       [
-        { mode: "fresh", text: "Could you possibly let me know whenever you get a chance?", state: "idle", key: "Existing text", delay: 950 },
+        {
+          mode: "fresh",
+          tokens: [
+            { id: "r_d1", text: "Could you possibly " },
+            { id: "r1", text: "let me know" },
+            { id: "r2", text: " when" },
+            { id: "r_d2", text: "ever" },
+            { id: "r3", text: " you" },
+            { id: "r_d3", text: " get a chance?" },
+          ],
+          state: "idle",
+          key: "Existing text",
+          delay: 950,
+        },
         { mode: "select", state: "rewrite", key: "Selected · Hold Right ⌥ · \"make this shorter\"", delay: 2050 },
-        { mode: "select-rewrite", state: "transcribing", key: "Rewriting…", delay: 800 },
-        { mode: "replace", text: "Let me know when you can.", state: "idle", key: "Done", delay: 3300 },
+        { mode: "select-rewrite", state: "transcribing", key: "Rewriting…", delay: 750 },
+        {
+          mode: "morph",
+          tokens: [
+            { id: "r1", text: "Let me know" },
+            { id: "r2", text: " when" },
+            { id: "r3", text: " you" },
+            { id: "r_n1", text: " can." },
+          ],
+          state: "idle",
+          key: "Done",
+          delay: 3400,
+        },
       ],
     ];
 
@@ -279,14 +303,18 @@ cd osskil &amp;&amp; ./scripts/bundle.sh --install</code></pre>
         textWrap.classList.add("is-fading");
         fadeTimer = window.setTimeout(() => {
           out.innerHTML = "";
-          if (opts.selectable && opts.text) {
+          if (opts.selectable && (opts.tokens || opts.text)) {
             const wrap = document.createElement("span");
             wrap.className = "demo-selection";
             const bg = document.createElement("span");
             bg.className = "demo-selection-bg";
             const label = document.createElement("span");
             label.className = "demo-selection-label";
-            label.textContent = opts.text;
+            if (opts.tokens) {
+              opts.tokens.forEach((t) => label.appendChild(makeTokenEl(t, false)));
+            } else if (opts.text) {
+              label.textContent = opts.text;
+            }
             wrap.appendChild(bg);
             wrap.appendChild(label);
             wrap.insertAdjacentHTML("beforeend", ibeamSVG);
