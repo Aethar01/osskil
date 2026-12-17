@@ -170,6 +170,14 @@ struct CorrectionDetectorTests {
             edited: "Hello friend"
         )
         #expect(deletion == nil)
+
+        // Plain grammatical inflections on lowercase words should NOT be learned.
+        #expect(CorrectionDetector.detect(inserted: "Check the file", edited: "Check the files") == nil)
+        #expect(CorrectionDetector.detect(inserted: "It work well", edited: "It worked well") == nil)
+        #expect(CorrectionDetector.detect(inserted: "We try that", edited: "We tried that") == nil)
+
+        // Proper noun / casing fixes still learn cleanly.
+        #expect(CorrectionDetector.detect(inserted: "Hi Elliot", edited: "Hi Elliott") == DetectedCorrection(spoken: "Elliot", replacement: "Elliott"))
     }
 
     @Test("extracts edited slice from surrounding field context")

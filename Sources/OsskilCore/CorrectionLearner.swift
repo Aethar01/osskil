@@ -112,9 +112,15 @@ public enum CorrectionDetector {
         guard !spokenCompact.isEmpty, !replacementCompact.isEmpty else { return nil }
 
         if spokenCompact != replacementCompact {
-            if oldSlice.count == 1 && newSlice.count == 1,
-               ignoredWords.contains(spokenCompact) && ignoredWords.contains(replacementCompact) {
-                return nil
+            if oldSlice.count == 1 && newSlice.count == 1 {
+                if ignoredWords.contains(spokenCompact) && ignoredWords.contains(replacementCompact) {
+                    return nil
+                }
+                // Ignore simple plural/tense/adverb edits on plain lowercase words (e.g. file -> files, work -> worked).
+                if spoken == spoken.lowercased() && replacement == replacement.lowercased()
+                    && isSimpleInflection(spokenCompact, replacementCompact) {
+                    return nil
+                }
             }
             let sim = similarity(spokenCompact, replacementCompact)
             guard sim >= 0.45 else { return nil }
@@ -129,6 +135,32 @@ public enum CorrectionDetector {
         }
 
         return DetectedCorrection(spoken: spoken, replacement: replacement)
+    }
+
+    private static func isSimpleInflection(_ a: String, _ b: String) -> Bool {
+        let (short, long) = a.count <= b.count ? (a, b) : (b, a)
+        guard short.count >= 2 else { return false }
+
+        let suffixes = ["s", "es", "ed", "d", "ing", "ly", "er", "est"]
+        for suffix in suffixes {
+            if long == short + suffix {
+                return true
+            }
+            // Doubled final consonant: run -> running, stop -> stopped
+            if let last = short.last, long == short + String(last) + suffix {
+                return true
+            }
+            // Silent 'e' drop: make -> making, move -> moved
+            if short.hasSuffix("e"), long == String(short.dropLast()) + suffix {
+                return true
+            }
+            // 'y' -> 'ies' / 'ied' / 'ier': try -> tried, copy -> copies
+            if short.hasSuffix("y"), (suffix == "es" || suffix == "ed" || suffix == "er"),
+               long == String(short.dropLast()) + "i" + suffix {
+                return true
+            }
+        }
+        return false
     }
 
     private static func tokenize(_ text: String) -> [String] {
