@@ -66,6 +66,7 @@ final class SettingsWindowController {
             vocabulary: controller.vocabulary,
             snippets: controller.snippets,
             history: controller.history,
+            updater: controller.updater,
             nav: nav
         )
         let hosting = NSHostingController(rootView: rootView)
@@ -93,6 +94,7 @@ struct SettingsView: View {
     @ObservedObject var vocabulary: VocabularyStore
     @ObservedObject var snippets: SnippetStore
     @ObservedObject var history: HistoryStore
+    @ObservedObject var updater: UpdateManager
     @ObservedObject var nav: SettingsNavigationState
 
     var body: some View {
@@ -201,7 +203,7 @@ struct SettingsView: View {
     private var detailPane: some View {
         switch nav.selectedTab {
         case .general:
-            GeneralPage(controller: controller, settings: settings, nav: nav)
+            GeneralPage(controller: controller, settings: settings, updater: updater, nav: nav)
         case .dictionary:
             DictionaryPage(settings: settings, vocabulary: vocabulary, snippets: snippets)
         case .models:
@@ -268,6 +270,7 @@ private struct SidebarItemButton: View {
 private struct GeneralPage: View {
     @ObservedObject var controller: DictationController
     @ObservedObject var settings: SettingsStore
+    @ObservedObject var updater: UpdateManager
     @ObservedObject var nav: SettingsNavigationState
 
     private var isModelMissing: Bool {
@@ -432,6 +435,8 @@ private struct GeneralPage: View {
                         get: { settings.launchAtLogin },
                         set: { settings.setLaunchAtLogin($0) }
                     ))
+                    CardDivider()
+                    updateRow
                 }
             }
             .padding(22)
@@ -439,6 +444,60 @@ private struct GeneralPage: View {
         .onAppear {
             controller.refreshDevices()
             controller.refreshPermissions()
+        }
+    }
+
+    @ViewBuilder
+    private var updateRow: some View {
+        HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Updates")
+                Text(updateStatusText)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            switch updater.state {
+            case .checking, .installing:
+                ProgressView()
+                    .controlSize(.small)
+            case .available(let info):
+                Button("Update to \(info.tagName)") {
+                    updater.installAvailableUpdate()
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+            case .downloading(_, let progress):
+                ProgressView(value: progress)
+                    .frame(width: 72)
+                Button("Cancel") {
+                    updater.cancelDownload()
+                }
+                .controlSize(.small)
+            case .upToDate, .failed:
+                Button("Check") {
+                    Task { await updater.checkForUpdates(userInitiated: true) }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+        }
+    }
+
+    private var updateStatusText: String {
+        switch updater.state {
+        case .upToDate:
+            return "v\(updater.currentVersion) · Latest update already installed"
+        case .checking:
+            return "Checking for updates…"
+        case .available(let info):
+            return "v\(updater.currentVersion) → \(info.tagName) available"
+        case .downloading(_, let progress):
+            return "Downloading update (\(Int(progress * 100))%)…"
+        case .installing:
+            return "Installing update…"
+        case .failed(let message):
+            return message
         }
     }
 

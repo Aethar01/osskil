@@ -86,7 +86,8 @@ struct OsskilApp: App {
             MenuBarView(
                 controller: controller,
                 settings: controller.settings,
-                history: controller.history
+                history: controller.history,
+                updater: controller.updater
             ) { tab in
                 settingsWindow.show(controller: controller, tab: tab)
             }

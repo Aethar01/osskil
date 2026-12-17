@@ -3,6 +3,7 @@ import Layout from "../layouts/Layout.astro";
 
 const REPO = "https://github.com/Aethar01/osskil";
 const RELEASES = `${REPO}/releases/latest`;
+const DIRECT_DMG = `${REPO}/releases/latest/download/Osskil-arm64.dmg`;
 
 const features = [
   {
@@ -60,7 +61,7 @@ const features = [
         </p>
 
         <div class="cta-row">
-          <a class="btn btn-primary" href={RELEASES} target="_blank" rel="noreferrer">
+          <a class="btn btn-primary" href={DIRECT_DMG}>
             Download DMG
           </a>
           <a class="btn btn-secondary" href={REPO} target="_blank" rel="noreferrer">

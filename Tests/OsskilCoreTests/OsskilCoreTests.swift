@@ -384,6 +384,19 @@ struct KeyboardCorrectionEngineTests {
     }
 }
 
+@Suite("SemVer")
+struct SemVerTests {
+    @Test("compares semantic version strings accurately")
+    func comparesVersions() {
+        #expect(SemVer.isNewer(remote: "v0.2.0", than: "0.1.0") == true)
+        #expect(SemVer.isNewer(remote: "v0.1.1", than: "0.1.0") == true)
+        #expect(SemVer.isNewer(remote: "1.0.0", than: "0.9.9") == true)
+        #expect(SemVer.isNewer(remote: "v0.1.0", than: "0.1.0") == false)
+        #expect(SemVer.isNewer(remote: "v0.0.9", than: "0.1.0") == false)
+        #expect(SemVer.isNewer(remote: "v0.2", than: "0.1.9") == true)
+    }
+}
+
 @Suite("SpeechEngine Integration")
 struct SpeechEngineIntegrationTests {
     private static func synthesizeHelloWorld() throws -> [Float] {

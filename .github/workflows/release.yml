@@ -101,11 +101,10 @@ jobs:
 
       - name: Prepare release artifacts
         run: |
-          TAG="${{ steps.version.outputs.tag }}"
           mkdir -p dist
-          cp build/Osskil.dmg "dist/Osskil-${TAG}-arm64.dmg"
-          ditto -c -k --sequesterRsrc --keepParent build/Osskil.app "dist/Osskil-${TAG}-arm64.zip"
-          (cd dist && shasum -a 256 "Osskil-${TAG}-arm64.dmg" "Osskil-${TAG}-arm64.zip" > SHA256SUMS.txt)
+          cp build/Osskil.dmg "dist/Osskil-arm64.dmg"
+          ditto -c -k --sequesterRsrc --keepParent build/Osskil.app "dist/Osskil-arm64.zip"
+          (cd dist && shasum -a 256 "Osskil-arm64.dmg" "Osskil-arm64.zip" > SHA256SUMS.txt)
           cat dist/SHA256SUMS.txt
 
       - name: Create GitHub Release
@@ -114,8 +113,8 @@ jobs:
         run: |
           TAG="${{ steps.version.outputs.tag }}"
           gh release create "$TAG" \
-            "dist/Osskil-${TAG}-arm64.dmg" \
-            "dist/Osskil-${TAG}-arm64.zip" \
+            "dist/Osskil-arm64.dmg" \
+            "dist/Osskil-arm64.zip" \
             "dist/SHA256SUMS.txt" \
             --title "Osskil $TAG" \
             --generate-notes

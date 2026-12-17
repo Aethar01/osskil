@@ -41,6 +41,7 @@ public final class DictationController: ObservableObject {
     public let vocabulary: VocabularyStore
     public let snippets: SnippetStore
     public let history: HistoryStore
+    public let updater: UpdateManager
 
     @Published public private(set) var phase: DictationPhase = .idle
     @Published public private(set) var modelState: ModelLoadState = .idle
@@ -81,13 +82,15 @@ public final class DictationController: ObservableObject {
         modelManager: ModelManager = ModelManager(),
         vocabulary: VocabularyStore = VocabularyStore(),
         snippets: SnippetStore = SnippetStore(),
-        history: HistoryStore = HistoryStore()
+        history: HistoryStore = HistoryStore(),
+        updater: UpdateManager = UpdateManager()
     ) {
         self.settings = settings
         self.modelManager = modelManager
         self.vocabulary = vocabulary
         self.snippets = snippets
         self.history = history
+        self.updater = updater
         self.hotkeyMonitor = HotkeyMonitor(
             config: HotkeyConfiguration(
                 holdKey: settings.holdKey,
@@ -104,6 +107,7 @@ public final class DictationController: ObservableObject {
         startWakeWatcher()
         startHotkeyMonitorIfTrusted()
         startPermissionWatcher()
+        updater.startBackgroundChecks()
         reloadModel(announceWhenReady: true)
     }
 

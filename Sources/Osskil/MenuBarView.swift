@@ -6,6 +6,7 @@ struct MenuBarView: View {
     @ObservedObject var controller: DictationController
     @ObservedObject var settings: SettingsStore
     @ObservedObject var history: HistoryStore
+    @ObservedObject var updater: UpdateManager
     let openSettings: (SettingsTab?) -> Void
 
     @State private var copiedID: UUID?
@@ -46,6 +47,10 @@ struct MenuBarView: View {
                 setupBanner(text: "Model failed to load", button: "Models") {
                     openSettings(.models)
                 }
+            }
+
+            if updater.state.hasUpdate {
+                updateBanner
             }
 
             HStack(spacing: 8) {
@@ -165,6 +170,53 @@ struct MenuBarView: View {
             controller.refreshDevices()
             controller.refreshPermissions()
         }
+    }
+
+    @ViewBuilder
+    private var updateBanner: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "arrow.down.circle.fill")
+                .foregroundStyle(OsskilTheme.sky)
+                .font(.caption)
+
+            switch updater.state {
+            case .available(let info):
+                Text("Update \(info.tagName)")
+                    .font(.caption)
+                Spacer()
+                Button("Update") { updater.installAvailableUpdate() }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.mini)
+
+            case .downloading(_, let progress):
+                ProgressView(value: progress)
+                    .frame(maxWidth: .infinity)
+                Button("Cancel") { updater.cancelDownload() }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+
+            case .installing:
+                Text("Installing update…")
+                    .font(.caption)
+                Spacer()
+                ProgressView().controlSize(.mini)
+
+            default:
+                EmptyView()
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(OsskilTheme.sky.opacity(0.12))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(OsskilTheme.sky.opacity(0.28), lineWidth: 0.75)
+        )
+        .padding(.horizontal, 12)
+        .padding(.bottom, 10)
     }
 
     private func setupBanner(text: String, button: String, action: @escaping () -> Void) -> some View {
