@@ -10,6 +10,7 @@ const features = [
   "Parakeet & Whisper on Metal",
   "Dictionary & auto-learn",
   "On-device cleanup & rewrite",
+  "Voice snippets & undo",
   "Private",
 ];
 ---
@@ -83,8 +84,8 @@ const features = [
       <section class="section" id="features">
         <h2 class="section-title">Built for daily dictation</h2>
         <div class="grid">
-          {features.map((title, i) => (
-            <article class={`card${i === features.length - 1 && features.length % 2 === 1 ? " card-wide" : ""}`}>
+          {features.map((title) => (
+            <article class="card">
               <h3>{title}</h3>
             </article>
           ))}
