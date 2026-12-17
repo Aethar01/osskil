@@ -90,6 +90,7 @@ public final class ModelManager: NSObject, ObservableObject {
     @Published public private(set) var downloadingModelID: String?
     @Published public private(set) var downloadProgress: Double = 0
     @Published public private(set) var downloadError: String?
+    @Published public private(set) var catalogRevision: Int = 0
 
     private var downloadTask: URLSessionDownloadTask?
     private var downloadSession: URLSession?
@@ -129,12 +130,39 @@ public final class ModelManager: NSObject, ObservableObject {
         return nil
     }
 
-    public static func localPath(for spec: WhisperModelSpec) -> String? {
-        let candidates = [
+    public static func localPaths(for spec: WhisperModelSpec) -> [URL] {
+        [
             appSupportModelsDirectory.appendingPathComponent(spec.filename),
             legacyWhisperDirectory.appendingPathComponent(spec.filename),
-        ]
-        return candidates.first { FileManager.default.fileExists(atPath: $0.path) }?.path
+        ].filter { FileManager.default.fileExists(atPath: $0.path) }
+    }
+
+    public static func localPath(for spec: WhisperModelSpec) -> String? {
+        localPaths(for: spec).first?.path
+    }
+
+    @discardableResult
+    public func delete(_ spec: WhisperModelSpec) -> Bool {
+        downloadError = nil
+        let urls = Self.localPaths(for: spec)
+        guard !urls.isEmpty else { return false }
+
+        for url in urls {
+            do {
+                try FileManager.default.trashItem(at: url, resultingItemURL: nil)
+            } catch {
+                do {
+                    try FileManager.default.removeItem(at: url)
+                } catch {
+                    downloadError = error.localizedDescription
+                    catalogRevision += 1
+                    return false
+                }
+            }
+        }
+
+        catalogRevision += 1
+        return true
     }
 
     public func download(
@@ -228,6 +256,7 @@ extension ModelManager: URLSessionDownloadDelegate {
                         try FileManager.default.removeItem(at: targetURL)
                     }
                     try FileManager.default.moveItem(at: movedTemp, to: targetURL)
+                    self.catalogRevision += 1
                     completion?(.success(targetURL))
                 } catch {
                     try? FileManager.default.removeItem(at: movedTemp)

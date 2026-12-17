@@ -145,6 +145,7 @@ public final class DictationController: ObservableObject {
         let name = URL(fileURLWithPath: path).lastPathComponent
         guard FileManager.default.fileExists(atPath: path) else {
             modelState = .missing(path)
+            Task { await speechEngine.unloadAll() }
             return
         }
         modelState = .loading(name)
@@ -165,6 +166,27 @@ public final class DictationController: ObservableObject {
                 let latestExpanded = NSString(string: self.settings.modelPath).expandingTildeInPath
                 guard latestExpanded == path else { return }
                 self.modelState = .failed(error.localizedDescription)
+            }
+        }
+    }
+
+    public func deleteModel(_ spec: WhisperModelSpec) {
+        let wasSelected = URL(fileURLWithPath: settings.modelPath).lastPathComponent == spec.filename
+        if wasSelected && phase != .idle {
+            cancelDictation()
+        }
+        guard modelManager.delete(spec) else { return }
+
+        if wasSelected {
+            if let fallback = ModelManager.discoverDefaultModelPath() {
+                settings.modelPath = fallback
+            } else {
+                let defaultPath = ModelManager.defaultExpectedModelPath
+                if settings.modelPath == defaultPath {
+                    reloadModel(path: defaultPath)
+                } else {
+                    settings.modelPath = defaultPath
+                }
             }
         }
     }

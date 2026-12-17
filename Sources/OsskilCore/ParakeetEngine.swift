@@ -212,6 +212,11 @@ public final class SpeechEngine: @unchecked Sendable {
         return kind
     }
 
+    public func unloadAll() async {
+        await whisper.unloadModel()
+        await parakeet.unloadModel()
+    }
+
     public func cancelCurrent() {
         whisper.cancelCurrent()
         parakeet.cancelCurrent()

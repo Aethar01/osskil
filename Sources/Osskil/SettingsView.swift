@@ -800,7 +800,10 @@ private struct ModelsPage: View {
     @ObservedObject var settings: SettingsStore
     @ObservedObject var modelManager: ModelManager
 
+    @State private var pendingDelete: WhisperModelSpec?
+
     var body: some View {
+        let _ = modelManager.catalogRevision
         VStack(alignment: .leading, spacing: 14) {
             HStack {
                 Text("Models")
@@ -858,25 +861,37 @@ private struct ModelsPage: View {
                                         .controlSize(.small)
                                 }
                             } else if let localPath {
-                                if selected {
-                                    switch controller.modelState {
-                                    case .loading:
-                                        ProgressView().controlSize(.small)
-                                    case .ready(let loadedName, _) where loadedName == spec.filename:
-                                        StatusPillBadge(text: "Active", color: OsskilTheme.mint)
-                                    case .failed:
-                                        Button("Retry") { controller.reloadModel(path: localPath) }
-                                            .buttonStyle(.bordered)
-                                            .controlSize(.small)
-                                    default:
+                                HStack(spacing: 8) {
+                                    if selected {
+                                        switch controller.modelState {
+                                        case .loading:
+                                            ProgressView().controlSize(.small)
+                                        case .ready(let loadedName, _) where loadedName == spec.filename:
+                                            StatusPillBadge(text: "Active", color: OsskilTheme.mint)
+                                        case .failed:
+                                            Button("Retry") { controller.reloadModel(path: localPath) }
+                                                .buttonStyle(.bordered)
+                                                .controlSize(.small)
+                                        default:
+                                            Button("Use") { settings.modelPath = localPath }
+                                                .buttonStyle(.bordered)
+                                                .controlSize(.small)
+                                        }
+                                    } else {
                                         Button("Use") { settings.modelPath = localPath }
                                             .buttonStyle(.bordered)
                                             .controlSize(.small)
                                     }
-                                } else {
-                                    Button("Use") { settings.modelPath = localPath }
-                                        .buttonStyle(.bordered)
-                                        .controlSize(.small)
+
+                                    Button {
+                                        pendingDelete = spec
+                                    } label: {
+                                        Image(systemName: "trash")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .help("Move model to Trash")
                                 }
                             } else if isRecommendedFirstRun {
                                 Button("Download") {
@@ -918,6 +933,22 @@ private struct ModelsPage: View {
             }
         }
         .padding(22)
+        .alert(
+            "Delete \(pendingDelete?.displayName ?? "model")?",
+            isPresented: Binding(
+                get: { pendingDelete != nil },
+                set: { if !$0 { pendingDelete = nil } }
+            ),
+            presenting: pendingDelete
+        ) { spec in
+            Button("Move to Trash", role: .destructive) {
+                controller.deleteModel(spec)
+                pendingDelete = nil
+            }
+            Button("Cancel", role: .cancel) {
+                pendingDelete = nil
+            }
+        }
     }
 
     private func chooseCustomFile() {
