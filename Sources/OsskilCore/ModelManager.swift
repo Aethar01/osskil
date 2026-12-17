@@ -1,0 +1,246 @@
+import Foundation
+
+public struct WhisperModelSpec: Identifiable, Hashable, Sendable {
+    public let id: String
+    public let displayName: String
+    public let engine: SpeechEngineKind
+    public let filename: String
+    public let sizeDescription: String
+    public let notes: String
+    public let downloadURL: URL
+
+    public static let catalog: [WhisperModelSpec] = [
+        WhisperModelSpec(
+            id: "parakeet-tdt-0.6b-v3-q8_0",
+            displayName: "Parakeet TDT 0.6B v3 (Q8_0)",
+            engine: .parakeet,
+            filename: "ggml-parakeet-tdt-0.6b-v3-q8_0.bin",
+            sizeDescription: "~637 MB",
+            notes: "Ultra-fast (~5–10x faster than Whisper), 25 languages",
+            downloadURL: URL(string: "https://huggingface.co/ggml-org/parakeet-GGUF/resolve/main/ggml-parakeet-tdt-0.6b-v3-q8_0.bin")!
+        ),
+        WhisperModelSpec(
+            id: "parakeet-tdt-0.6b-v3-q4_k",
+            displayName: "Parakeet TDT 0.6B v3 (Q4_K)",
+            engine: .parakeet,
+            filename: "ggml-parakeet-tdt-0.6b-v3-q4_k.bin",
+            sizeDescription: "~396 MB",
+            notes: "Smallest & fastest Parakeet TDT model",
+            downloadURL: URL(string: "https://huggingface.co/ggml-org/parakeet-GGUF/resolve/main/ggml-parakeet-tdt-0.6b-v3-q4_k.bin")!
+        ),
+        WhisperModelSpec(
+            id: "large-v3-turbo-q5_0",
+            displayName: "Whisper Large v3 Turbo (Q5_0)",
+            engine: .whisper,
+            filename: "ggml-large-v3-turbo-q5_0.bin",
+            sizeDescription: "~547 MB",
+            notes: "Best prompt/vocabulary biasing, 99 languages",
+            downloadURL: URL(string: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin")!
+        ),
+        WhisperModelSpec(
+            id: "large-v3-turbo-q8_0",
+            displayName: "Whisper Large v3 Turbo (Q8_0)",
+            engine: .whisper,
+            filename: "ggml-large-v3-turbo-q8_0.bin",
+            sizeDescription: "~874 MB",
+            notes: "Higher precision Whisper turbo model",
+            downloadURL: URL(string: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q8_0.bin")!
+        ),
+        WhisperModelSpec(
+            id: "small.en",
+            displayName: "Whisper Small (English)",
+            engine: .whisper,
+            filename: "ggml-small.en.bin",
+            sizeDescription: "~466 MB",
+            notes: "Lightweight English-only Whisper model",
+            downloadURL: URL(string: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.en.bin")!
+        ),
+        WhisperModelSpec(
+            id: "base.en",
+            displayName: "Whisper Base (English)",
+            engine: .whisper,
+            filename: "ggml-base.en.bin",
+            sizeDescription: "~142 MB",
+            notes: "Very fast, lower accuracy",
+            downloadURL: URL(string: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.en.bin")!
+        ),
+    ]
+}
+
+@MainActor
+public final class ModelManager: NSObject, ObservableObject {
+    @Published public private(set) var downloadingModelID: String?
+    @Published public private(set) var downloadProgress: Double = 0
+    @Published public private(set) var downloadError: String?
+
+    private var downloadTask: URLSessionDownloadTask?
+    private var downloadSession: URLSession?
+    private var activeTargetURL: URL?
+    private var activeCompletion: ((Result<URL, Error>) -> Void)?
+
+    public static var appSupportModelsDirectory: URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+        return base.appendingPathComponent("Osskil/Models", isDirectory: true)
+    }
+
+    public static var legacyWhisperDirectory: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".local/share/whisper", isDirectory: true)
+    }
+
+    public static var defaultExpectedModelPath: String {
+        appSupportModelsDirectory.appendingPathComponent("ggml-parakeet-tdt-0.6b-v3-q8_0.bin").path
+    }
+
+    public static func discoverDefaultModelPath() -> String? {
+        for spec in WhisperModelSpec.catalog {
+            if let path = localPath(for: spec) {
+                return path
+            }
+        }
+        for dir in [legacyWhisperDirectory, appSupportModelsDirectory] {
+            if let contents = try? FileManager.default.contentsOfDirectory(
+                at: dir,
+                includingPropertiesForKeys: nil
+            ) {
+                if let bin = contents.first(where: { $0.pathExtension == "bin" }) {
+                    return bin.path
+                }
+            }
+        }
+        return nil
+    }
+
+    public static func localPath(for spec: WhisperModelSpec) -> String? {
+        let candidates = [
+            appSupportModelsDirectory.appendingPathComponent(spec.filename),
+            legacyWhisperDirectory.appendingPathComponent(spec.filename),
+        ]
+        return candidates.first { FileManager.default.fileExists(atPath: $0.path) }?.path
+    }
+
+    public func download(
+        _ spec: WhisperModelSpec,
+        completion: @escaping (Result<URL, Error>) -> Void
+    ) {
+        cancelDownload()
+        downloadError = nil
+
+        do {
+            try FileManager.default.createDirectory(
+                at: Self.appSupportModelsDirectory,
+                withIntermediateDirectories: true
+            )
+        } catch {
+            downloadError = error.localizedDescription
+            completion(.failure(error))
+            return
+        }
+
+        let targetURL = Self.appSupportModelsDirectory.appendingPathComponent(spec.filename)
+        activeTargetURL = targetURL
+        activeCompletion = completion
+        downloadingModelID = spec.id
+        downloadProgress = 0
+
+        let session = URLSession(configuration: .default, delegate: self, delegateQueue: .main)
+        downloadSession = session
+        let task = session.downloadTask(with: spec.downloadURL)
+        downloadTask = task
+        task.resume()
+    }
+
+    public func cancelDownload() {
+        downloadTask?.cancel()
+        downloadTask = nil
+        downloadSession?.invalidateAndCancel()
+        downloadSession = nil
+        downloadingModelID = nil
+        downloadProgress = 0
+        activeTargetURL = nil
+        activeCompletion = nil
+    }
+}
+
+extension ModelManager: URLSessionDownloadDelegate {
+    nonisolated public func urlSession(
+        _ session: URLSession,
+        downloadTask: URLSessionDownloadTask,
+        didWriteData bytesWritten: Int64,
+        totalBytesWritten: Int64,
+        totalBytesExpectedToWrite: Int64
+    ) {
+        guard totalBytesExpectedToWrite > 0 else { return }
+        let fraction = Double(totalBytesWritten) / Double(totalBytesExpectedToWrite)
+        Task { @MainActor in
+            self.downloadProgress = min(max(fraction, 0), 1)
+        }
+    }
+
+    nonisolated public func urlSession(
+        _ session: URLSession,
+        downloadTask: URLSessionDownloadTask,
+        didFinishDownloadingTo location: URL
+    ) {
+        let tempCopy = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString + ".bin")
+        let copyResult: Result<URL, Error>
+        do {
+            try FileManager.default.moveItem(at: location, to: tempCopy)
+            copyResult = .success(tempCopy)
+        } catch {
+            copyResult = .failure(error)
+        }
+
+        Task { @MainActor in
+            guard let targetURL = self.activeTargetURL else { return }
+            let completion = self.activeCompletion
+            self.downloadingModelID = nil
+            self.downloadProgress = 0
+            self.downloadTask = nil
+            self.downloadSession?.finishTasksAndInvalidate()
+            self.downloadSession = nil
+            self.activeTargetURL = nil
+            self.activeCompletion = nil
+
+            switch copyResult {
+            case .success(let movedTemp):
+                do {
+                    if FileManager.default.fileExists(atPath: targetURL.path) {
+                        try FileManager.default.removeItem(at: targetURL)
+                    }
+                    try FileManager.default.moveItem(at: movedTemp, to: targetURL)
+                    completion?(.success(targetURL))
+                } catch {
+                    try? FileManager.default.removeItem(at: movedTemp)
+                    self.downloadError = error.localizedDescription
+                    completion?(.failure(error))
+                }
+            case .failure(let error):
+                self.downloadError = error.localizedDescription
+                completion?(.failure(error))
+            }
+        }
+    }
+
+    nonisolated public func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didCompleteWithError error: Error?
+    ) {
+        guard let error else { return }
+        if (error as NSError).code == NSURLErrorCancelled { return }
+        Task { @MainActor in
+            let completion = self.activeCompletion
+            self.downloadingModelID = nil
+            self.downloadProgress = 0
+            self.downloadTask = nil
+            self.downloadSession?.finishTasksAndInvalidate()
+            self.downloadSession = nil
+            self.activeTargetURL = nil
+            self.activeCompletion = nil
+            self.downloadError = error.localizedDescription
+            completion?(.failure(error))
+        }
+    }
+}

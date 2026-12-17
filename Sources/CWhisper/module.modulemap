@@ -1,0 +1,8 @@
+module CWhisper [system] {
+    header "shim.h"
+    link "whisper"
+    link "parakeet"
+    link "ggml"
+    link "ggml-base"
+    export *
+}

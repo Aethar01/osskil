@@ -1,0 +1,764 @@
+import AppKit
+import Combine
+import Foundation
+import OsskilCore
+
+public enum ModelLoadState: Equatable {
+    case idle
+    case loading(String)
+    case ready(String, SpeechEngineKind)
+    case missing(String)
+    case failed(String)
+
+    public var shortLabel: String {
+        switch self {
+        case .idle: "Not loaded"
+        case .loading(let name): "Loading \(name)…"
+        case .ready(let name, let kind): "\(kind.displayName) · \(name)"
+        case .missing: "Model missing"
+        case .failed: "Model load failed"
+        }
+    }
+
+    public var isReady: Bool {
+        if case .ready = self { return true }
+        return false
+    }
+}
+
+public enum PillMode: Equatable {
+    case hidden
+    case listening
+    case rewriting
+    case transcribing
+    case notice(String)
+}
+
+@MainActor
+public final class DictationController: ObservableObject {
+    public let settings: SettingsStore
+    public let modelManager: ModelManager
+    public let vocabulary: VocabularyStore
+    public let snippets: SnippetStore
+    public let history: HistoryStore
+
+    @Published public private(set) var phase: DictationPhase = .idle
+    @Published public private(set) var modelState: ModelLoadState = .idle
+    @Published public private(set) var audioLevel: Float = 0
+    @Published public private(set) var pillMode: PillMode = .hidden
+    @Published public private(set) var availableDevices: [AudioInputDevice] = []
+    @Published public private(set) var accessibilityTrusted: Bool = Permissions.isAccessibilityTrusted
+    @Published public private(set) var microphoneAuthorized: Bool = Permissions.microphoneStatus == .authorized
+    @Published public private(set) var hotkeyActive: Bool = false
+
+    private let recorder = AudioRecorder()
+    private let speechEngine = SpeechEngine()
+    private let injector = TextInjector()
+    private let learner = CorrectionLearner()
+    private let keyboardLearner = KeyboardCorrectionTracker()
+    private let mediaDucking = MediaDuckingController()
+    private let soundFeedback = SoundFeedback()
+    private let hotkeyMonitor: HotkeyMonitor
+    private let pillController = PillPanelController()
+    private var deviceWatcher: AudioDeviceWatcher?
+
+    private var stateMachine = HoldKeyStateMachine()
+    private var stabilizer = LiveStreamStabilizer()
+    private var transcriptionTask: Task<Void, Never>?
+    private var liveStreamTask: Task<Void, Never>?
+    private var noticeTask: Task<Void, Never>?
+    private var permissionPollTask: Task<Void, Never>?
+    private var recordingStartedAt: Date?
+    private var activeContext = AppContextSnapshot()
+    private var targetAppPID: pid_t?
+    private var isRewriteSession = false
+    private var lastStreamedText = ""
+    private var cancellables: Set<AnyCancellable> = []
+
+    public init(
+        settings: SettingsStore = SettingsStore(),
+        modelManager: ModelManager = ModelManager(),
+        vocabulary: VocabularyStore = VocabularyStore(),
+        snippets: SnippetStore = SnippetStore(),
+        history: HistoryStore = HistoryStore()
+    ) {
+        self.settings = settings
+        self.modelManager = modelManager
+        self.vocabulary = vocabulary
+        self.snippets = snippets
+        self.history = history
+        self.hotkeyMonitor = HotkeyMonitor(
+            config: HotkeyConfiguration(
+                holdKey: settings.holdKey,
+                toggleEnabled: settings.toggleEnabled,
+                toggleShortcut: settings.toggleShortcut
+            )
+        )
+
+        setupBindings()
+        refreshDevices()
+        refreshPermissions()
+        prewarmRecorder()
+        startDeviceWatcher()
+        startHotkeyMonitorIfTrusted()
+        startPermissionWatcher()
+        reloadModel(announceWhenReady: true)
+    }
+
+    public func setHotkeyCapturePaused(_ paused: Bool) {
+        hotkeyMonitor.isPaused = paused
+    }
+
+    public func refreshDevices() {
+        availableDevices = AudioDeviceManager.listInputDevices()
+    }
+
+    public func refreshPermissions() {
+        accessibilityTrusted = Permissions.isAccessibilityTrusted
+        microphoneAuthorized = Permissions.microphoneStatus == .authorized
+        if accessibilityTrusted && !hotkeyMonitor.isRunning {
+            startHotkeyMonitorIfTrusted()
+        }
+    }
+
+    public func requestAccessibility() {
+        Permissions.requestAccessibilityPrompt()
+        refreshPermissions()
+    }
+
+    public func requestMicrophone() {
+        Task {
+            _ = await Permissions.requestMicrophoneAccess()
+            refreshPermissions()
+        }
+    }
+
+    public func reloadModel(path overridePath: String? = nil, announceWhenReady: Bool = false) {
+        let rawPath = overridePath ?? settings.modelPath
+        let path = NSString(string: rawPath).expandingTildeInPath
+        let name = URL(fileURLWithPath: path).lastPathComponent
+        guard FileManager.default.fileExists(atPath: path) else {
+            modelState = .missing(path)
+            return
+        }
+        modelState = .loading(name)
+        Task {
+            do {
+                let kind = try await speechEngine.loadModel(at: path)
+                // Ignore stale load completions if the user switched models again mid-load.
+                let latestExpanded = NSString(string: self.settings.modelPath).expandingTildeInPath
+                guard latestExpanded == path else { return }
+                self.modelState = .ready(name, kind)
+                if announceWhenReady && self.accessibilityTrusted && self.microphoneAuthorized {
+                    let hint = self.settings.holdKey != .none
+                        ? "Osskil ready (hold \(self.settings.holdKey.displayName))"
+                        : "Osskil ready"
+                    self.showNotice(hint)
+                }
+            } catch {
+                let latestExpanded = NSString(string: self.settings.modelPath).expandingTildeInPath
+                guard latestExpanded == path else { return }
+                self.modelState = .failed(error.localizedDescription)
+            }
+        }
+    }
+
+    public func toggleDictation() {
+        let now = ProcessInfo.processInfo.systemUptime
+        if let action = stateMachine.handleToggle(now: now) {
+            perform(action)
+        }
+    }
+
+    public func cancelDictation() {
+        if let action = stateMachine.handleCancel() {
+            perform(action)
+        }
+    }
+
+    public func copyRecord(_ record: TranscriptRecord) {
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(record.text, forType: .string)
+    }
+
+    // MARK: - Setup
+
+    private func setupBindings() {
+        hotkeyMonitor.isDictationActive = { [weak self] in
+            guard let self else { return false }
+            return self.phase != .idle
+        }
+
+        hotkeyMonitor.onEvent = { [weak self] event in
+            self?.handleHotkeyEvent(event)
+        }
+
+        hotkeyMonitor.shouldTrackKeystrokes = { [weak self] in
+            self?.keyboardLearner.isArmed ?? false
+        }
+
+        hotkeyMonitor.onKeystroke = { [weak self] keystroke in
+            self?.keyboardLearner.handleKeystroke(keystroke)
+        }
+
+        Publishers.CombineLatest3(
+            settings.$holdKey,
+            settings.$toggleEnabled,
+            settings.$toggleShortcut
+        )
+        .dropFirst()
+        .sink { [weak self] holdKey, toggleEnabled, toggleShortcut in
+            self?.hotkeyMonitor.updateConfiguration(
+                HotkeyConfiguration(
+                    holdKey: holdKey,
+                    toggleEnabled: toggleEnabled,
+                    toggleShortcut: toggleShortcut
+                )
+            )
+        }
+        .store(in: &cancellables)
+
+        settings.$inputDeviceName
+            .dropFirst()
+            .removeDuplicates()
+            .sink { [weak self] newName in
+                guard let self else { return }
+                let uid = AudioDeviceManager.resolveDeviceUID(
+                    preferredName: newName,
+                    fallbackOnClamshell: self.settings.fallbackOnClamshell
+                )
+                self.recorder.prepare(deviceUID: uid)
+            }
+            .store(in: &cancellables)
+
+        settings.$modelPath
+            .dropFirst()
+            .removeDuplicates()
+            .sink { [weak self] newPath in
+                self?.reloadModel(path: newPath)
+            }
+            .store(in: &cancellables)
+    }
+
+    private func prewarmRecorder() {
+        guard microphoneAuthorized else { return }
+        let uid = AudioDeviceManager.resolveDeviceUID(
+            preferredName: settings.inputDeviceName,
+            fallbackOnClamshell: settings.fallbackOnClamshell
+        )
+        recorder.prepare(deviceUID: uid)
+    }
+
+    private func startDeviceWatcher() {
+        deviceWatcher = AudioDeviceWatcher { [weak self] in
+            guard let self else { return }
+            self.refreshDevices()
+            if self.phase == .idle {
+                self.recorder.invalidatePreparedSession()
+                self.prewarmRecorder()
+            }
+        }
+    }
+
+    private func startHotkeyMonitorIfTrusted() {
+        hotkeyActive = hotkeyMonitor.start()
+    }
+
+    private func startPermissionWatcher() {
+        permissionPollTask?.cancel()
+        permissionPollTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(1.5))
+                guard let self else { return }
+                let trusted = Permissions.isAccessibilityTrusted
+                let mic = Permissions.microphoneStatus == .authorized
+                if trusted != self.accessibilityTrusted {
+                    self.accessibilityTrusted = trusted
+                }
+                if mic != self.microphoneAuthorized {
+                    self.microphoneAuthorized = mic
+                }
+                if trusted && !self.hotkeyMonitor.isRunning {
+                    self.startHotkeyMonitorIfTrusted()
+                }
+            }
+        }
+    }
+
+    // MARK: - State Machine Execution
+
+    private func handleHotkeyEvent(_ event: HotkeyEvent) {
+        let now = ProcessInfo.processInfo.systemUptime
+        let action: DictationAction?
+        switch event {
+        case .holdModifierChanged(let isDown):
+            action = stateMachine.handleHoldModifierChanged(
+                isDown: isDown,
+                now: now,
+                minHold: settings.minHoldSeconds
+            )
+        case .otherKeyOrModifierPressed:
+            action = stateMachine.handleOtherKeyOrModifierPressed()
+        case .toggleTriggered:
+            action = stateMachine.handleToggle(now: now)
+        case .escapePressed:
+            action = stateMachine.handleCancel()
+        }
+
+        if let action {
+            perform(action)
+        }
+    }
+
+    private func perform(_ action: DictationAction) {
+        switch action {
+        case .startRecording:
+            beginRecording()
+        case .stopAndTranscribe:
+            finishRecordingAndTranscribe()
+        case .cancel:
+            abortEverything(playSound: phase == .recording)
+        }
+    }
+
+    private func beginRecording() {
+        noticeTask?.cancel()
+        learner.cancel()
+        keyboardLearner.cancel()
+        stabilizer.reset()
+
+        guard case .ready = modelState else {
+            stateMachine.markRecordingFailed()
+            phase = .idle
+            switch modelState {
+            case .loading:
+                showNotice("Model still loading…")
+            case .missing:
+                showNotice("No speech model found. Open Settings.")
+            default:
+                showNotice("Speech model unavailable")
+            }
+            return
+        }
+
+        if Permissions.microphoneStatus == .notDetermined {
+            stateMachine.markRecordingFailed()
+            phase = .idle
+            Task {
+                let granted = await Permissions.requestMicrophoneAccess()
+                self.refreshPermissions()
+                if !granted {
+                    self.showNotice("Microphone access denied")
+                }
+            }
+            return
+        }
+
+        activeContext = ContextInspector.capture()
+        targetAppPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        lastStreamedText = ""
+        isRewriteSession = settings.enableSelectionRewrite
+            && (activeContext.selectedText?.trimmingCharacters(in: .whitespacesAndNewlines).count ?? 0) >= 2
+
+        let deviceUID = AudioDeviceManager.resolveDeviceUID(
+            preferredName: settings.inputDeviceName,
+            fallbackOnClamshell: settings.fallbackOnClamshell
+        )
+
+        do {
+            if settings.autoPauseMedia {
+                mediaDucking.pauseIfPlaying()
+            }
+            if settings.enableSoundEffects {
+                soundFeedback.play(isRewriteSession ? .rewriteStart : .start)
+            }
+
+            try recorder.start(deviceUID: deviceUID) { [weak self] level in
+                Task { @MainActor [weak self] in
+                    guard let self, self.phase == .recording else { return }
+                    self.audioLevel = self.audioLevel * 0.35 + level * 0.65
+                    self.pillController.updateLevel(self.audioLevel)
+                }
+            }
+            recordingStartedAt = Date()
+            phase = .recording
+            audioLevel = 0
+            let mode: PillMode = isRewriteSession ? .rewriting : .listening
+            pillMode = mode
+            pillController.show(mode: mode)
+
+            if settings.enableLiveStreaming && !isRewriteSession {
+                startLiveStreamingLoop()
+            }
+        } catch {
+            mediaDucking.resumeIfPausedByUs()
+            stateMachine.markRecordingFailed()
+            phase = .idle
+            showNotice(error.localizedDescription)
+        }
+    }
+
+    private func startLiveStreamingLoop() {
+        liveStreamTask?.cancel()
+        let context = activeContext
+        let expectedPID = targetAppPID
+        let language = settings.language
+        let trimSilence = settings.enableVADTrimming
+        let smartSpacing = settings.enableSmartSpacing
+        let perAppStyle = settings.enablePerAppStyle
+        let removeFillers = settings.removeFillers
+        let resolveSelfCorrections = settings.resolveSelfCorrections
+
+        let vocabPrompt = vocabulary.buildWhisperPrompt(basePrompt: settings.prompt)
+        let contextHints = (settings.enableContextPrompt && context.bundleID != Bundle.main.bundleIdentifier)
+            ? context.promptHints
+            : []
+        let fullPrompt = ([vocabPrompt] + contextHints).filter { !$0.isEmpty }.joined(separator: ", ")
+        let protectedWords = Set((vocabulary.entries.map(\.replacement) + contextHints).map { $0.lowercased() })
+
+        // Parakeet runs ~50ms per tick; Whisper needs slightly more breathing room.
+        let pollIntervalMs = (speechEngine.activeKind == .parakeet) ? 340 : 750
+
+        liveStreamTask = Task { @MainActor [weak self] in
+            var lastSampleCount = 0
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(pollIntervalMs))
+                guard let self, !Task.isCancelled, self.phase == .recording else { return }
+
+                // Stop streaming into the field if the user switched apps mid-recording.
+                if let expectedPID,
+                   NSWorkspace.shared.frontmostApplication?.processIdentifier != expectedPID {
+                    continue
+                }
+
+                let snap = self.recorder.snapshot()
+                let windowStart = self.stabilizer.committedSampleOffset
+                let windowLen = snap.count - windowStart
+                // Wait for at least ~0.45s in the active window and ~0.22s of new audio since last pass.
+                guard windowLen >= 7_200, snap.count - lastSampleCount >= 3_500 else { continue }
+                lastSampleCount = snap.count
+
+                let windowSamples = windowStart > 0 ? Array(snap[windowStart...]) : snap
+
+                do {
+                    let raw = try await self.speechEngine.transcribe(
+                        samples: windowSamples,
+                        language: language,
+                        prompt: fullPrompt.isEmpty ? nil : fullPrompt,
+                        trimSilence: trimSilence
+                    )
+                    guard !Task.isCancelled, self.phase == .recording else { return }
+                    if let expectedPID,
+                       NSWorkspace.shared.frontmostApplication?.processIdentifier != expectedPID {
+                        continue
+                    }
+
+                    // Don't stream partial "scratch that" commands into the text box.
+                    if BuiltInVoiceCommand.detect(in: raw) != nil {
+                        continue
+                    }
+
+                    let dictApplied = self.vocabulary.applyReplacements(to: raw)
+                    let ruleCleaned = RuleBasedCleanup.clean(
+                        dictApplied,
+                        removeFillers: removeFillers,
+                        resolveSelfCorrections: resolveSelfCorrections
+                    )
+                    let stabilized = self.stabilizer.update(windowHypothesis: ruleCleaned)
+                    self.stabilizer.commitWindowIfLong(
+                        totalSamples: snap,
+                        currentWindowText: ruleCleaned
+                    )
+
+                    let formatted = ContextFormatter.format(
+                        stabilized,
+                        context: context,
+                        enableSmartSpacing: smartSpacing,
+                        enablePerAppStyle: perAppStyle,
+                        protectedWords: protectedWords
+                    )
+
+                    guard formatted != self.lastStreamedText else { continue }
+                    let previous = self.lastStreamedText
+                    self.lastStreamedText = formatted
+                    await self.injector.applyLiveDiff(from: previous, to: formatted)
+                } catch {
+                    // Ignore cancellation or transient live pass errors; final pass handles the full clip.
+                }
+            }
+        }
+    }
+
+    private func finishRecordingAndTranscribe() {
+        liveStreamTask?.cancel()
+        liveStreamTask = nil
+        speechEngine.cancelCurrent()
+
+        let alreadyStreamed = lastStreamedText
+        lastStreamedText = ""
+        let finalStabilizer = stabilizer
+        stabilizer.reset()
+
+        let samples = recorder.stop()
+        mediaDucking.resumeIfPausedByUs()
+
+        let elapsed = recordingStartedAt.map { Date().timeIntervalSince($0) } ?? 0
+        recordingStartedAt = nil
+        audioLevel = 0
+
+        guard !samples.isEmpty else {
+            finishIdle()
+            if alreadyStreamed.isEmpty {
+                showNotice("No audio captured (check mic)")
+            }
+            return
+        }
+
+        if settings.enableSoundEffects {
+            soundFeedback.play(.stop)
+        }
+
+        phase = .transcribing
+        pillMode = .transcribing
+        pillController.show(mode: .transcribing)
+
+        let context = activeContext
+        let expectedPID = targetAppPID
+        let rewriteMode = isRewriteSession
+        let language = settings.language
+        let trimSilence = settings.enableVADTrimming
+        let insertionMode = settings.insertionMode
+        let keepClipboard = settings.keepClipboard
+        let autoLearn = settings.autoLearnCorrections
+        let cleanupConfig = settings.cleanupConfig
+        let smartSpacing = settings.enableSmartSpacing
+        let perAppStyle = settings.enablePerAppStyle
+
+        var promptParts: [String] = []
+        let vocabPrompt = vocabulary.buildWhisperPrompt(basePrompt: settings.prompt)
+        if !vocabPrompt.isEmpty { promptParts.append(vocabPrompt) }
+        let contextHints = (settings.enableContextPrompt && context.bundleID != Bundle.main.bundleIdentifier)
+            ? context.promptHints
+            : []
+        if !contextHints.isEmpty { promptParts.append(contextHints.joined(separator: ", ")) }
+        let fullPrompt = promptParts.joined(separator: ", ")
+
+        let extraPromptTerms = settings.prompt
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        // Only pass user-configured vocabulary (never window titles) to LLM cleanup,
+        // and only when a similar word actually appears in the transcript.
+        let vocabTerms = vocabulary.entries.map(\.replacement) + extraPromptTerms
+        let protectedWords = Set((vocabTerms + contextHints).map { $0.lowercased() })
+
+        let tailOffset = min(finalStabilizer.committedSampleOffset, samples.count)
+        let tailSamples = tailOffset > 0 ? Array(samples[tailOffset...]) : samples
+
+        transcriptionTask?.cancel()
+        transcriptionTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let tailRaw = tailSamples.isEmpty
+                    ? ""
+                    : try await self.speechEngine.transcribe(
+                        samples: tailSamples,
+                        language: language,
+                        prompt: fullPrompt.isEmpty ? nil : fullPrompt,
+                        trimSilence: trimSilence
+                    )
+                guard !Task.isCancelled, self.phase == .transcribing else { return }
+                let rawText = finalStabilizer.combineWithFinalTail(tailRaw)
+
+                let stillSameApp = expectedPID == nil
+                    || NSWorkspace.shared.frontmostApplication?.processIdentifier == expectedPID
+
+                guard !rawText.isEmpty else {
+                    if !alreadyStreamed.isEmpty && stillSameApp {
+                        await self.injector.applyLiveDiff(from: alreadyStreamed, to: "")
+                    }
+                    self.finishIdle()
+                    return
+                }
+
+                // Built-in "scratch that" undo command.
+                if BuiltInVoiceCommand.detect(in: rawText) == .scratchThat {
+                    if !alreadyStreamed.isEmpty && stillSameApp {
+                        await self.injector.applyLiveDiff(from: alreadyStreamed, to: "")
+                    }
+                    self.finishIdle()
+                    self.injector.sendUndo()
+                    self.showNotice("Undid last dictation")
+                    return
+                }
+
+                // Select + Speak Rewrite Mode.
+                if rewriteMode, let selected = context.selectedText, !selected.isEmpty {
+                    let instruction = self.vocabulary.applyReplacements(to: rawText)
+                    if let rewritten = await TextCleanupEngine.rewrite(
+                        selectedText: selected,
+                        instruction: instruction,
+                        style: context.styleProfile,
+                        config: cleanupConfig
+                    ), !rewritten.isEmpty {
+                        guard !Task.isCancelled, self.phase == .transcribing else { return }
+                        self.finishIdle()
+                        self.injector.insert(rewritten, mode: insertionMode, keepClipboard: keepClipboard)
+                        self.history.append(
+                            TranscriptRecord(
+                                text: rewritten,
+                                durationSeconds: elapsed,
+                                appName: context.appName,
+                                wasRewrite: true
+                            )
+                        )
+                        return
+                    }
+                }
+
+                // Voice snippet exact match.
+                if let snippetExpansion = self.snippets.match(transcript: rawText) {
+                    self.finishIdle()
+                    if !alreadyStreamed.isEmpty && stillSameApp {
+                        await self.injector.applyLiveDiff(from: alreadyStreamed, to: snippetExpansion)
+                    } else {
+                        self.injector.insert(snippetExpansion, mode: insertionMode, keepClipboard: keepClipboard)
+                    }
+                    self.history.append(
+                        TranscriptRecord(
+                            text: snippetExpansion,
+                            durationSeconds: elapsed,
+                            appName: context.appName
+                        )
+                    )
+                    return
+                }
+
+                // Standard dictation pipeline: dictionary -> cleanup -> dictionary -> context spacing/style.
+                let dictApplied = self.vocabulary.applyReplacements(to: rawText)
+                let cleaned = await TextCleanupEngine.cleanup(
+                    dictApplied,
+                    style: context.styleProfile,
+                    vocabularyTerms: vocabTerms,
+                    config: cleanupConfig
+                )
+                guard !Task.isCancelled, self.phase == .transcribing else { return }
+
+                let postDict = self.vocabulary.applyReplacements(to: cleaned)
+                let finalText = ContextFormatter.format(
+                    postDict,
+                    context: context,
+                    enableSmartSpacing: smartSpacing,
+                    enablePerAppStyle: perAppStyle,
+                    protectedWords: protectedWords
+                )
+
+                self.finishIdle()
+
+                guard !finalText.isEmpty else {
+                    if !alreadyStreamed.isEmpty && stillSameApp {
+                        await self.injector.applyLiveDiff(from: alreadyStreamed, to: "")
+                    }
+                    return
+                }
+
+                if !alreadyStreamed.isEmpty && stillSameApp {
+                    await self.injector.applyLiveDiff(from: alreadyStreamed, to: finalText)
+                    if keepClipboard {
+                        let pb = NSPasteboard.general
+                        pb.clearContents()
+                        pb.setString(finalText, forType: .string)
+                    }
+                } else {
+                    self.injector.insert(finalText, mode: insertionMode, keepClipboard: keepClipboard)
+                }
+
+                self.history.append(
+                    TranscriptRecord(
+                        text: finalText,
+                        durationSeconds: elapsed,
+                        appName: context.appName
+                    )
+                )
+
+                if autoLearn {
+                    let learnTarget = finalText.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let handleLearned: @MainActor (DetectedCorrection) -> Void = { [weak self] correction in
+                        guard let self else { return }
+                        self.learner.cancel()
+                        self.keyboardLearner.cancel()
+                        self.vocabulary.add(
+                            spoken: correction.spoken,
+                            replacement: correction.replacement,
+                            source: .learned
+                        )
+                        self.showNotice("Learned: \(correction.spoken) → \(correction.replacement)")
+                    }
+                    self.learner.observePostInsertion(insertedText: learnTarget, onLearned: handleLearned)
+                    self.keyboardLearner.arm(insertedText: learnTarget, onLearned: handleLearned)
+                }
+            } catch WhisperEngineError.cancelled {
+                // Already reset by abortEverything().
+            } catch {
+                guard !Task.isCancelled else { return }
+                self.finishIdle()
+                self.showNotice("Transcription failed")
+            }
+        }
+    }
+
+    private func finishIdle() {
+        stateMachine.markTranscriptionFinished()
+        phase = .idle
+        isRewriteSession = false
+        targetAppPID = nil
+        pillMode = .hidden
+        pillController.hide()
+    }
+
+    private func abortEverything(playSound: Bool) {
+        liveStreamTask?.cancel()
+        liveStreamTask = nil
+        let streamedToErase = lastStreamedText
+        lastStreamedText = ""
+        let expectedPID = targetAppPID
+        targetAppPID = nil
+
+        recorder.stopAndDiscard()
+        mediaDucking.resumeIfPausedByUs()
+        speechEngine.cancelCurrent()
+        transcriptionTask?.cancel()
+        transcriptionTask = nil
+        recordingStartedAt = nil
+        isRewriteSession = false
+        audioLevel = 0
+        phase = .idle
+        pillMode = .hidden
+        pillController.hide()
+
+        if !streamedToErase.isEmpty,
+           expectedPID == nil || NSWorkspace.shared.frontmostApplication?.processIdentifier == expectedPID {
+            Task { @MainActor in
+                await self.injector.applyLiveDiff(from: streamedToErase, to: "")
+            }
+        }
+        if playSound && settings.enableSoundEffects {
+            soundFeedback.play(.cancel)
+        }
+    }
+
+    private func showNotice(_ message: String) {
+        noticeTask?.cancel()
+        pillMode = .notice(message)
+        pillController.show(mode: .notice(message))
+        noticeTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(2.2))
+            guard let self, !Task.isCancelled else { return }
+            if case .notice = self.pillMode {
+                self.pillMode = .hidden
+                self.pillController.hide()
+            }
+        }
+    }
+}
