@@ -154,38 +154,64 @@ cd osskil &amp;&amp; ./scripts/bundle.sh --install</code></pre>
   </div>
 
   <script>
+    type Token = {
+      id?: string;
+      text: string;
+    };
+
     type Step = {
-      mode: "fresh" | "append" | "replace" | "select" | "select-rewrite";
+      mode: "fresh" | "append" | "morph" | "replace" | "select" | "select-rewrite";
       text?: string;
+      tokens?: Token[];
       state: "listening" | "transcribing" | "rewrite" | "idle";
       key: string;
       delay: number;
     };
 
     const scenes: Step[][] = [
-      // 0: Self-correction
+      // 0: Self-correction (kept words slide smoothly together while removed words fade out)
       [
-        { mode: "fresh", text: "Let's meet", state: "listening", key: "Listening · Hold Right ⌥", delay: 800 },
-        { mode: "append", text: " Tuesday,", state: "listening", key: "Listening · Hold Right ⌥", delay: 850 },
-        { mode: "append", text: " actually make that", state: "listening", key: "Listening · Hold Right ⌥", delay: 950 },
-        { mode: "append", text: " Wednesday at three.", state: "listening", key: "Listening · Hold Right ⌥", delay: 950 },
-        { mode: "replace", text: "Let's meet Tuesday, actually make that Wednesday at three.", state: "transcribing", key: "Cleaning up…", delay: 800 },
-        { mode: "replace", text: "Let's meet Wednesday at 3.", state: "idle", key: "Done", delay: 3200 },
+        { mode: "fresh", tokens: [{ id: "m1", text: "Let's meet" }], state: "listening", key: "Listening · Hold Right ⌥", delay: 780 },
+        { mode: "append", tokens: [{ id: "d1", text: " Tuesday," }], state: "listening", key: "Listening · Hold Right ⌥", delay: 840 },
+        { mode: "append", tokens: [{ id: "d2", text: " actually make that" }], state: "listening", key: "Listening · Hold Right ⌥", delay: 940 },
+        { mode: "append", tokens: [{ id: "m2", text: " Wednesday at" }, { id: "d3", text: " three." }], state: "listening", key: "Listening · Hold Right ⌥", delay: 960 },
+        { mode: "replace", state: "transcribing", key: "Cleaning up…", delay: 650 },
+        {
+          mode: "morph",
+          tokens: [
+            { id: "m1", text: "Let's meet" },
+            { id: "m2", text: " Wednesday at" },
+            { id: "n1", text: " 3." },
+          ],
+          state: "idle",
+          key: "Done",
+          delay: 3400,
+        },
       ],
-      // 1: Filler cleanup
+      // 1: Filler cleanup (fillers strike & fade out as kept words glide left to close gaps)
       [
-        { mode: "fresh", text: "Um, can you send me", state: "listening", key: "Listening · Hold Right ⌥", delay: 820 },
-        { mode: "append", text: " the, uh,", state: "listening", key: "Listening · Hold Right ⌥", delay: 800 },
-        { mode: "append", text: " Q3 deck before Friday?", state: "listening", key: "Listening · Hold Right ⌥", delay: 950 },
-        { mode: "replace", text: "Um, can you send me the, uh, Q3 deck before Friday?", state: "transcribing", key: "Cleaning up…", delay: 800 },
-        { mode: "replace", text: "Can you send me the Q3 deck before Friday?", state: "idle", key: "Done", delay: 3200 },
+        { mode: "fresh", tokens: [{ id: "f1", text: "Um, " }, { id: "k1", text: "can you send me" }], state: "listening", key: "Listening · Hold Right ⌥", delay: 840 },
+        { mode: "append", tokens: [{ id: "k2", text: " the" }, { id: "f2", text: ", uh," }], state: "listening", key: "Listening · Hold Right ⌥", delay: 820 },
+        { mode: "append", tokens: [{ id: "k3", text: " Q3 deck before Friday?" }], state: "listening", key: "Listening · Hold Right ⌥", delay: 980 },
+        { mode: "replace", state: "transcribing", key: "Cleaning up…", delay: 650 },
+        {
+          mode: "morph",
+          tokens: [
+            { id: "k1", text: "Can you send me" },
+            { id: "k2", text: " the" },
+            { id: "k3", text: " Q3 deck before Friday?" },
+          ],
+          state: "idle",
+          key: "Done",
+          delay: 3400,
+        },
       ],
       // 2: Selection rewrite (plain text -> I-beam sweeps selection -> purple rewrite -> result)
       [
-        { mode: "fresh", text: "Could you possibly let me know whenever you get a chance?", state: "idle", key: "Existing text", delay: 900 },
+        { mode: "fresh", text: "Could you possibly let me know whenever you get a chance?", state: "idle", key: "Existing text", delay: 950 },
         { mode: "select", state: "rewrite", key: "Selected · Hold Right ⌥ · \"make this shorter\"", delay: 2050 },
-        { mode: "select-rewrite", state: "transcribing", key: "Rewriting…", delay: 850 },
-        { mode: "replace", text: "Let me know when you can.", state: "idle", key: "Done", delay: 3200 },
+        { mode: "select-rewrite", state: "transcribing", key: "Rewriting…", delay: 800 },
+        { mode: "replace", text: "Let me know when you can.", state: "idle", key: "Done", delay: 3300 },
       ],
     ];
 
@@ -230,36 +256,120 @@ cd osskil &amp;&amp; ./scripts/bundle.sh --install</code></pre>
         keycap.textContent = key;
       };
 
+      const clearGhosts = () => {
+        textWrap.querySelectorAll(".demo-ghost").forEach((el) => el.remove());
+      };
+
+      const makeTokenEl = (token: Token, animateIn: boolean) => {
+        const span = document.createElement("span");
+        span.className = animateIn ? "demo-token is-entering" : "demo-token";
+        if (token.id) span.dataset.tokenId = token.id;
+        span.textContent = token.text;
+        return span;
+      };
+
       const ibeamSVG = `<svg class="demo-ibeam" viewBox="0 0 12 22" fill="none" aria-hidden="true">
         <path d="M2.5 2H9.5M2.5 20H9.5M6 2V20" stroke="#0a0b0e" stroke-width="3.2" stroke-linecap="round"/>
         <path d="M2.5 2H9.5M2.5 20H9.5M6 2V20" stroke="#ffffff" stroke-width="1.4" stroke-linecap="round"/>
       </svg>`;
 
-      const crossFadeTo = (text: string, selectable: boolean) => {
+      const crossFadeTo = (opts: { text?: string; tokens?: Token[]; selectable?: boolean }) => {
         window.clearTimeout(fadeTimer);
+        clearGhosts();
         textWrap.classList.add("is-fading");
         fadeTimer = window.setTimeout(() => {
           out.innerHTML = "";
-          if (selectable) {
+          if (opts.selectable && opts.text) {
             const wrap = document.createElement("span");
             wrap.className = "demo-selection";
             const bg = document.createElement("span");
             bg.className = "demo-selection-bg";
             const label = document.createElement("span");
             label.className = "demo-selection-label";
-            label.textContent = text;
+            label.textContent = opts.text;
             wrap.appendChild(bg);
             wrap.appendChild(label);
             wrap.insertAdjacentHTML("beforeend", ibeamSVG);
             out.appendChild(wrap);
-          } else {
+          } else if (opts.tokens) {
+            opts.tokens.forEach((t) => out.appendChild(makeTokenEl(t, false)));
+          } else if (opts.text) {
             const span = document.createElement("span");
             span.className = "demo-word";
-            span.textContent = text;
+            span.textContent = opts.text;
             out.appendChild(span);
           }
           textWrap.classList.remove("is-fading");
-        }, 260);
+        }, 240);
+      };
+
+      // FLIP morph: kept tokens smoothly glide to their new positions while removed tokens fade out in place.
+      const morphTokens = (nextTokens: Token[]) => {
+        clearGhosts();
+        const wrapRect = textWrap.getBoundingClientRect();
+        const nextIds = new Set(nextTokens.map((t) => t.id).filter(Boolean));
+        const firstRects = new Map<string, DOMRect>();
+        const removedGhosts: HTMLElement[] = [];
+
+        out.querySelectorAll<HTMLElement>(".demo-token").forEach((el) => {
+          const id = el.dataset.tokenId;
+          const rect = el.getBoundingClientRect();
+          if (id && nextIds.has(id)) {
+            firstRects.set(id, rect);
+          } else {
+            const ghost = document.createElement("span");
+            ghost.className = "demo-ghost";
+            ghost.textContent = el.textContent;
+            ghost.style.left = `${rect.left - wrapRect.left}px`;
+            ghost.style.top = `${rect.top - wrapRect.top}px`;
+            removedGhosts.push(ghost);
+          }
+        });
+
+        out.innerHTML = "";
+        const inserted: HTMLElement[] = [];
+        for (const token of nextTokens) {
+          const isKept = Boolean(token.id && firstRects.has(token.id));
+          const el = makeTokenEl(token, !isKept);
+          out.appendChild(el);
+          inserted.push(el);
+        }
+
+        removedGhosts.forEach((g) => textWrap.appendChild(g));
+
+        // Invert kept tokens back to their pre-cleanup positions.
+        const moving: HTMLElement[] = [];
+        for (const el of inserted) {
+          const id = el.dataset.tokenId;
+          if (!id) continue;
+          const first = firstRects.get(id);
+          if (!first) continue;
+          const last = el.getBoundingClientRect();
+          const dx = first.left - last.left;
+          const dy = first.top - last.top;
+          if (Math.abs(dx) > 0.5 || Math.abs(dy) > 0.5) {
+            el.style.transition = "none";
+            el.style.transform = `translate(${dx}px, ${dy}px)`;
+            moving.push(el);
+          }
+        }
+
+        // Play!
+        window.requestAnimationFrame(() => {
+          textWrap.getBoundingClientRect();
+          removedGhosts.forEach((g) => g.classList.add("is-leaving"));
+          for (const el of moving) {
+            el.style.transition = "transform 0.52s cubic-bezier(0.22, 1, 0.36, 1)";
+            el.style.transform = "translate(0, 0)";
+          }
+          window.setTimeout(() => {
+            removedGhosts.forEach((g) => g.remove());
+            for (const el of moving) {
+              el.style.transition = "";
+              el.style.transform = "";
+            }
+          }, 560);
+        });
       };
 
       const run = () => {
@@ -271,13 +381,13 @@ cd osskil &amp;&amp; ./scripts/bundle.sh --install</code></pre>
         if (step.mode === "fresh") {
           const isRewriteScene = sceneIdx === 2;
           caret.style.opacity = isRewriteScene ? "0" : "1";
-          crossFadeTo(step.text || "", isRewriteScene);
+          crossFadeTo({ text: step.text, tokens: step.tokens, selectable: isRewriteScene });
         } else if (step.mode === "append") {
           caret.style.opacity = "1";
-          const span = document.createElement("span");
-          span.className = "demo-word";
-          span.textContent = step.text || "";
-          out.appendChild(span);
+          (step.tokens || []).forEach((t) => out.appendChild(makeTokenEl(t, true)));
+        } else if (step.mode === "morph" && step.tokens) {
+          caret.style.opacity = "1";
+          morphTokens(step.tokens);
         } else if (step.mode === "select") {
           caret.style.opacity = "0";
           const sel = out.querySelector<HTMLElement>(".demo-selection");
@@ -292,10 +402,10 @@ cd osskil &amp;&amp; ./scripts/bundle.sh --install</code></pre>
           caret.style.opacity = "0";
           const sel = out.querySelector<HTMLElement>(".demo-selection");
           if (sel) sel.classList.add("is-cursor-hidden");
-        } else if (step.mode === "replace") {
+        } else if (step.mode === "replace" && step.text) {
           caret.style.opacity = "1";
           if (out.textContent !== step.text) {
-            crossFadeTo(step.text || "", false);
+            crossFadeTo({ text: step.text });
           }
         }
 
@@ -312,6 +422,7 @@ cd osskil &amp;&amp; ./scripts/bundle.sh --install</code></pre>
           const target = Number(tab.dataset.scene || 0);
           window.clearTimeout(timer);
           window.clearTimeout(fadeTimer);
+          clearGhosts();
           sceneIdx = target;
           stepIdx = 0;
           run();
