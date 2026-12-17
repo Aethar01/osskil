@@ -846,9 +846,11 @@ private struct ModelsPage: View {
                                         StatusPillBadge(text: "Recommended", color: OsskilTheme.mint)
                                     }
                                 }
-                                Text(spec.sizeDescription)
+                                Text("\(spec.sizeDescription) · \(spec.notes)")
                                     .font(.caption2)
                                     .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
                             }
 
                             Spacer()

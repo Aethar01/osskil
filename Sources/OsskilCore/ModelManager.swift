@@ -16,7 +16,7 @@ public struct WhisperModelSpec: Identifiable, Hashable, Sendable {
             engine: .parakeet,
             filename: "ggml-parakeet-tdt-0.6b-v3-q8_0.bin",
             sizeDescription: "~637 MB",
-            notes: "Ultra-fast (~5–10x faster than Whisper), 25 languages",
+            notes: "Fast and accurate, 25 languages",
             downloadURL: URL(string: "https://huggingface.co/ggml-org/parakeet-GGUF/resolve/main/ggml-parakeet-tdt-0.6b-v3-q8_0.bin")!
         ),
         WhisperModelSpec(
@@ -25,7 +25,7 @@ public struct WhisperModelSpec: Identifiable, Hashable, Sendable {
             engine: .parakeet,
             filename: "ggml-parakeet-tdt-0.6b-v3-q4_k.bin",
             sizeDescription: "~396 MB",
-            notes: "Smallest & fastest Parakeet TDT model",
+            notes: "Smaller and lighter, 25 languages",
             downloadURL: URL(string: "https://huggingface.co/ggml-org/parakeet-GGUF/resolve/main/ggml-parakeet-tdt-0.6b-v3-q4_k.bin")!
         ),
         WhisperModelSpec(
@@ -34,7 +34,7 @@ public struct WhisperModelSpec: Identifiable, Hashable, Sendable {
             engine: .parakeet,
             filename: "ggml-parakeet-tdt-0.6b-v3-f16.bin",
             sizeDescription: "~1.2 GB",
-            notes: "Full unquantized Parakeet precision",
+            notes: "Full precision Parakeet, 25 languages",
             downloadURL: URL(string: "https://huggingface.co/ggml-org/parakeet-GGUF/resolve/main/ggml-parakeet-tdt-0.6b-v3-f16.bin")!
         ),
         WhisperModelSpec(
@@ -43,7 +43,7 @@ public struct WhisperModelSpec: Identifiable, Hashable, Sendable {
             engine: .whisper,
             filename: "ggml-large-v3-turbo-q5_0.bin",
             sizeDescription: "~547 MB",
-            notes: "Best prompt/vocabulary biasing, 99 languages",
+            notes: "Strong custom word biasing, 99 languages",
             downloadURL: URL(string: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin")!
         ),
         WhisperModelSpec(
@@ -52,7 +52,7 @@ public struct WhisperModelSpec: Identifiable, Hashable, Sendable {
             engine: .whisper,
             filename: "ggml-large-v3-turbo-q8_0.bin",
             sizeDescription: "~833 MB",
-            notes: "Higher precision Whisper turbo model",
+            notes: "Higher precision Turbo, 99 languages",
             downloadURL: URL(string: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q8_0.bin")!
         ),
         WhisperModelSpec(
@@ -61,7 +61,7 @@ public struct WhisperModelSpec: Identifiable, Hashable, Sendable {
             engine: .whisper,
             filename: "ggml-large-v3-q5_0.bin",
             sizeDescription: "~1.03 GB",
-            notes: "Maximum accuracy for accents & 99 languages",
+            notes: "Best for accents and rare words, slower",
             downloadURL: URL(string: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-q5_0.bin")!
         ),
         WhisperModelSpec(
@@ -70,7 +70,7 @@ public struct WhisperModelSpec: Identifiable, Hashable, Sendable {
             engine: .whisper,
             filename: "ggml-small.en.bin",
             sizeDescription: "~466 MB",
-            notes: "Lightweight English-only Whisper model",
+            notes: "Compact English-only Whisper model",
             downloadURL: URL(string: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.en.bin")!
         ),
         WhisperModelSpec(
@@ -79,7 +79,7 @@ public struct WhisperModelSpec: Identifiable, Hashable, Sendable {
             engine: .whisper,
             filename: "ggml-base.en.bin",
             sizeDescription: "~142 MB",
-            notes: "Very fast, lower accuracy",
+            notes: "Tiny English-only model, lower accuracy",
             downloadURL: URL(string: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.en.bin")!
         ),
     ]
