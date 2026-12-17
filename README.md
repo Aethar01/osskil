@@ -8,6 +8,8 @@ Local speech-to-text for macOS. Hold a key, speak, and text streams straight to 
 
 Drag **Osskil** into `/Applications`, open it, grant Accessibility and Microphone access, and download a model (Parakeet TDT v3 is recommended).
 
+If macOS blocks the first launch, go to **System Settings -> Privacy & Security -> Open Anyway**, or run `xattr -cr /Applications/Osskil.app`.
+
 ## Shortcuts
 
 | Action | Key |

@@ -43,7 +43,7 @@ const features = [
         </p>
 
         <div class="cta-row">
-          <a class="btn btn-primary" href={DIRECT_DMG}>
+          <a class="btn btn-primary" id="download-dmg-btn" href={DIRECT_DMG}>
             Download DMG
           </a>
           <a class="btn btn-secondary" href={REPO} target="_blank" rel="noreferrer">
@@ -128,6 +128,32 @@ cd osskil &amp;&amp; ./scripts/bundle.sh --install</code></pre>
       </div>
     </footer>
   </div>
+
+  <dialog class="install-modal" id="download-modal" aria-labelledby="install-modal-title">
+    <div class="install-modal-header">
+      <div>
+        <h2 id="install-modal-title">Download started</h2>
+        <p class="install-modal-sub">Two quick steps to open Osskil on macOS:</p>
+      </div>
+      <button class="install-modal-close" type="button" id="download-modal-close" aria-label="Close">×</button>
+    </div>
+
+    <ol class="install-modal-steps">
+      <li>Open <code>Osskil-arm64.dmg</code> and drag <strong>Osskil</strong> into <strong>Applications</strong>.</li>
+      <li>
+        If macOS blocks the first launch, open <strong>System Settings → Privacy &amp; Security → Open Anyway</strong>, or run:
+      </li>
+    </ol>
+
+    <div class="install-modal-cmd">
+      <code id="install-xattr-cmd">xattr -cr /Applications/Osskil.app</code>
+      <button type="button" class="install-copy-btn" id="install-copy-btn">Copy</button>
+    </div>
+
+    <div class="install-modal-footer">
+      <button type="button" class="btn btn-primary install-done-btn" id="download-modal-done">Done</button>
+    </div>
+  </dialog>
 
   <script>
     type Token = {
@@ -434,6 +460,38 @@ cd osskil &amp;&amp; ./scripts/bundle.sh --install</code></pre>
       });
 
       timer = window.setTimeout(run, 1400);
+    }
+
+    const dmgBtn = document.getElementById("download-dmg-btn");
+    const modal = document.getElementById("download-modal") as HTMLDialogElement | null;
+    const closeBtn = document.getElementById("download-modal-close");
+    const doneBtn = document.getElementById("download-modal-done");
+    const copyBtn = document.getElementById("install-copy-btn");
+    const xattrCmd = document.getElementById("install-xattr-cmd");
+
+    if (dmgBtn && modal) {
+      dmgBtn.addEventListener("click", () => {
+        if (!modal.open) modal.showModal();
+      });
+      closeBtn?.addEventListener("click", () => modal.close());
+      doneBtn?.addEventListener("click", () => modal.close());
+      modal.addEventListener("click", (event) => {
+        if (event.target === modal) modal.close();
+      });
+    }
+
+    if (copyBtn && xattrCmd) {
+      copyBtn.addEventListener("click", async () => {
+        try {
+          await navigator.clipboard.writeText(xattrCmd.textContent || "");
+          copyBtn.textContent = "Copied";
+          window.setTimeout(() => {
+            copyBtn.textContent = "Copy";
+          }, 1500);
+        } catch {
+          // Clipboard API unavailable
+        }
+      });
     }
   </script>
 </Layout>
