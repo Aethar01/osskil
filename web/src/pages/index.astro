@@ -80,16 +80,15 @@ const features = [
         </div>
       </section>
 
-      <section class="section feature-section" id="features">
+      <section class="section" id="features">
         <h2 class="section-title">Built for daily dictation</h2>
-        <ul class="feature-rows">
-          {features.map((title) => (
-            <li>
-              <span class="feature-dot" aria-hidden="true"></span>
-              <span>{title}</span>
-            </li>
+        <div class="grid">
+          {features.map((title, i) => (
+            <article class={`card${i === features.length - 1 && features.length % 2 === 1 ? " card-wide" : ""}`}>
+              <h3>{title}</h3>
+            </article>
           ))}
-        </ul>
+        </div>
       </section>
 
       <section class="section" id="install">
