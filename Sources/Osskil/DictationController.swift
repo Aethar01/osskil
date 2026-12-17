@@ -549,6 +549,7 @@ public final class DictationController: ObservableObject {
         let insertionMode = settings.insertionMode
         let keepClipboard = settings.keepClipboard
         let autoLearn = settings.autoLearnCorrections
+        let autoLearnWindow = settings.autoLearnWindowSeconds
         let cleanupConfig = settings.cleanupConfig
         let smartSpacing = settings.enableSmartSpacing
         let perAppStyle = settings.enablePerAppStyle
@@ -734,8 +735,16 @@ public final class DictationController: ObservableObject {
                         )
                         self.showNotice("Learned: \(correction.spoken) → \(correction.replacement)")
                     }
-                    self.learner.observePostInsertion(insertedText: learnTarget, onLearned: handleLearned)
-                    self.keyboardLearner.arm(insertedText: learnTarget, onLearned: handleLearned)
+                    self.learner.observePostInsertion(
+                        insertedText: learnTarget,
+                        windowSeconds: autoLearnWindow,
+                        onLearned: handleLearned
+                    )
+                    self.keyboardLearner.arm(
+                        insertedText: learnTarget,
+                        windowSeconds: autoLearnWindow,
+                        onLearned: handleLearned
+                    )
                 }
             } catch WhisperEngineError.cancelled {
                 // Already reset by abortEverything().

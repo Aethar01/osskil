@@ -227,6 +227,7 @@ public final class SettingsStore: ObservableObject {
         static let keepClipboard = "osskil.keepClipboard"
         static let insertionMode = "osskil.insertionMode"
         static let autoLearnCorrections = "osskil.autoLearnCorrections"
+        static let autoLearnWindowSeconds = "osskil.autoLearnWindowSeconds"
         static let cleanupBackend = "osskil.cleanupBackend"
         static let removeFillers = "osskil.removeFillers"
         static let resolveSelfCorrections = "osskil.resolveSelfCorrections"
@@ -297,6 +298,11 @@ public final class SettingsStore: ObservableObject {
 
     @Published public var autoLearnCorrections: Bool {
         didSet { defaults.set(autoLearnCorrections, forKey: Keys.autoLearnCorrections) }
+    }
+
+    /// Observation window in seconds for auto-learning corrections (15, 30, or 60).
+    @Published public var autoLearnWindowSeconds: Int {
+        didSet { defaults.set(autoLearnWindowSeconds, forKey: Keys.autoLearnWindowSeconds) }
     }
 
     @Published public var cleanupBackend: CleanupBackend {
@@ -431,6 +437,9 @@ public final class SettingsStore: ObservableObject {
         } else {
             self.autoLearnCorrections = true
         }
+
+        let savedWindow = defaults.integer(forKey: Keys.autoLearnWindowSeconds)
+        self.autoLearnWindowSeconds = [15, 30, 60].contains(savedWindow) ? savedWindow : 30
 
         if let rawBackend = defaults.string(forKey: Keys.cleanupBackend),
            let backend = CleanupBackend(rawValue: rawBackend) {

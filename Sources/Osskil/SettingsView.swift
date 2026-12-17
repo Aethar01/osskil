@@ -640,7 +640,25 @@ private struct DictionaryPage: View {
 
             if mode == .words {
                 SettingsCard {
-                    ToggleRow("Auto-learn corrections", isOn: $settings.autoLearnCorrections)
+                    HStack(spacing: 10) {
+                        Text("Auto-learn corrections")
+                        Spacer()
+                        if settings.autoLearnCorrections {
+                            Picker("", selection: $settings.autoLearnWindowSeconds) {
+                                Text("15s").tag(15)
+                                Text("30s").tag(30)
+                                Text("60s").tag(60)
+                            }
+                            .pickerStyle(.segmented)
+                            .labelsHidden()
+                            .controlSize(.small)
+                            .frame(width: 118)
+                        }
+                        Toggle("", isOn: $settings.autoLearnCorrections)
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+                    }
                 }
             }
 

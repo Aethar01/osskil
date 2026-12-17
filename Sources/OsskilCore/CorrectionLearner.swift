@@ -1,3 +1,4 @@
+import AppKit
 import ApplicationServices
 import Foundation
 
@@ -185,10 +186,15 @@ public final class CorrectionLearner {
 
     public func observePostInsertion(
         insertedText: String,
+        windowSeconds: Int = 30,
         onLearned: @escaping @MainActor (DetectedCorrection) -> Void
     ) {
         cancel()
         guard !insertedText.isEmpty, Permissions.isAccessibilityTrusted else { return }
+
+        let initialPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        let pollMs = 600
+        let maxIterations = max(1, (max(5, windowSeconds) * 1000) / pollMs)
 
         watchTask = Task { @MainActor in
             // Wait briefly for paste / typing to settle into the target field.
@@ -206,10 +212,30 @@ public final class CorrectionLearner {
             var stableCycles = 0
             var hasSeenChange = false
 
-            // Poll for up to ~15 seconds; once the user edits and pauses ~1.6s, extract the correction.
-            for _ in 0..<20 {
-                try? await Task.sleep(for: .milliseconds(800))
+            // Poll up to `windowSeconds`; exit early on app switch, or commit after 1.8s idle settle.
+            for _ in 0..<maxIterations {
+                try? await Task.sleep(for: .milliseconds(pollMs))
                 guard !Task.isCancelled else { return }
+
+                let switchedApp = initialPID != nil
+                    && NSWorkspace.shared.frontmostApplication?.processIdentifier != initialPID
+
+                if switchedApp {
+                    // If the user already edited the field right before switching apps, commit it now.
+                    if hasSeenChange,
+                       let editedSlice = CorrectionDetector.extractEditedSlice(
+                           postInsertField: postInsertField,
+                           inserted: insertedText,
+                           afterField: lastObserved
+                       ),
+                       let correction = CorrectionDetector.detect(
+                           inserted: insertedText,
+                           edited: editedSlice
+                       ) {
+                        onLearned(correction)
+                    }
+                    return
+                }
 
                 guard let current = FocusedTextField.textValue(of: element) else {
                     return
@@ -221,7 +247,7 @@ public final class CorrectionLearner {
                     stableCycles = 0
                 } else if hasSeenChange {
                     stableCycles += 1
-                    if stableCycles >= 2 {
+                    if stableCycles >= 3 { // ~1.8s settle pause
                         if let editedSlice = CorrectionDetector.extractEditedSlice(
                             postInsertField: postInsertField,
                             inserted: insertedText,

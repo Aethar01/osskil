@@ -1,3 +1,4 @@
+import AppKit
 import Carbon.HIToolbox
 import Foundation
 
@@ -141,6 +142,7 @@ public final class KeyboardCorrectionTracker {
     private var engine = KeyboardCorrectionEngine()
     private var pauseTask: Task<Void, Never>?
     private var expireTask: Task<Void, Never>?
+    private var expectedPID: pid_t?
     private var onLearned: (@MainActor (DetectedCorrection) -> Void)?
 
     public var isArmed: Bool { engine.isArmed }
@@ -149,15 +151,18 @@ public final class KeyboardCorrectionTracker {
 
     public func arm(
         insertedText: String,
+        windowSeconds: Int = 30,
         onLearned: @escaping @MainActor (DetectedCorrection) -> Void
     ) {
         cancel()
         engine.arm(insertedText: insertedText)
         guard engine.isArmed else { return }
+        self.expectedPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
         self.onLearned = onLearned
 
+        let clampedWindow = max(5, windowSeconds)
         expireTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .seconds(12))
+            try? await Task.sleep(for: .seconds(clampedWindow))
             guard !Task.isCancelled else { return }
             self?.cancel()
         }
@@ -168,12 +173,21 @@ public final class KeyboardCorrectionTracker {
         pauseTask = nil
         expireTask?.cancel()
         expireTask = nil
+        expectedPID = nil
         engine.disarm()
         onLearned = nil
     }
 
     public func handleKeystroke(_ event: KeystrokeEvent) {
         guard engine.isArmed else { return }
+
+        // End early if the user switched to another app.
+        if let expectedPID,
+           NSWorkspace.shared.frontmostApplication?.processIdentifier != expectedPID {
+            cancel()
+            return
+        }
+
         pauseTask?.cancel()
 
         if let detected = engine.handle(event) {
@@ -189,7 +203,7 @@ public final class KeyboardCorrectionTracker {
         }
 
         pauseTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(1500))
+            try? await Task.sleep(for: .milliseconds(1800))
             guard let self, !Task.isCancelled else { return }
             if let detected = self.engine.finalizeOnPause() {
                 let callback = self.onLearned
