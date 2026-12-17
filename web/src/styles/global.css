@@ -220,6 +220,22 @@ a {
   line-height: 1.5;
   color: var(--text);
   letter-spacing: -0.01em;
+  transition: opacity 0.35s ease;
+}
+
+.demo-text.is-fading {
+  opacity: 0;
+}
+
+.demo-word {
+  display: inline;
+  animation: wordIn 0.42s ease forwards;
+}
+
+.demo-highlight {
+  background: rgba(184, 122, 242, 0.22);
+  border-radius: 4px;
+  padding: 1px 4px;
 }
 
 .demo-caret {
@@ -248,22 +264,35 @@ a {
   align-items: center;
   gap: 3px;
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5);
+  transition: opacity 0.35s ease, transform 0.35s ease;
+}
+
+.pill[data-state="idle"] {
+  opacity: 0.28;
+  transform: scale(0.95);
+}
+
+.pill[data-state="idle"] .pill-bar {
+  background: rgba(255, 255, 255, 0.4);
+  animation: none;
+  height: 4px;
 }
 
 .pill-bar {
   width: 2.5px;
   border-radius: 99px;
   background: var(--coral);
-  animation: wave 1.1s ease-in-out infinite;
+  transition: background-color 0.25s ease;
+  animation: wave 1.15s ease-in-out infinite;
 }
 
 .pill[data-state="rewrite"] .pill-bar {
   background: var(--violet);
 }
 
-.pill[data-state="done"] .pill-bar {
+.pill[data-state="transcribing"] .pill-bar {
   background: var(--sky);
-  animation-duration: 1.5s;
+  animation-duration: 1.4s;
 }
 
 .pill-bar:nth-child(1) { height: 5px; animation-delay: 0.0s; }
@@ -384,6 +413,11 @@ a {
 
 @keyframes blink {
   50% { opacity: 0; }
+}
+
+@keyframes wordIn {
+  from { opacity: 0; }
+  to { opacity: 1; }
 }
 
 @keyframes wave {

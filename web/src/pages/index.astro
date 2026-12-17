@@ -79,11 +79,11 @@ const features = [
               </div>
               <span class="demo-keycap" id="demo-keycap">Hold Right ⌥</span>
             </div>
-            <div class="demo-text">
-              <span id="demo-output">Ship the release build on Wednesday.</span><span class="demo-caret"></span>
+            <div class="demo-text" id="demo-text">
+              <span id="demo-output">Let's meet Wednesday at 3.</span><span class="demo-caret"></span>
             </div>
             <div class="demo-pill-row">
-              <div class="pill" id="demo-pill" data-state="listening" aria-label="Waveform status">
+              <div class="pill" id="demo-pill" data-state="idle" aria-label="Waveform status">
                 <span class="pill-bar"></span>
                 <span class="pill-bar"></span>
                 <span class="pill-bar"></span>
@@ -147,32 +147,97 @@ cd osskil &amp;&amp; ./scripts/bundle.sh --install</code></pre>
   </div>
 
   <script>
-    const frames = [
-      { text: "Let's meet", state: "listening", key: "Hold Right ⌥", delay: 420 },
-      { text: "Let's meet Tuesday,", state: "listening", key: "Hold Right ⌥", delay: 520 },
-      { text: "Let's meet Tuesday, actually make that", state: "listening", key: "Hold Right ⌥", delay: 580 },
-      { text: "Let's meet Tuesday, actually make that Wednesday.", state: "listening", key: "Hold Right ⌥", delay: 750 },
-      { text: "Let's meet Wednesday.", state: "done", key: "Cleaned on-device", delay: 1900 },
-      { text: "Let's ship Osskil", state: "listening", key: "Hold Right ⌥", delay: 500 },
-      { text: "Let's ship Osskil v0.1", state: "listening", key: "Hold Right ⌥", delay: 520 },
-      { text: "Let's ship Osskil v0.1 today.", state: "done", key: "Parakeet TDT · 64ms", delay: 2000 },
+    type Step = {
+      mode: "append" | "replace" | "highlight";
+      text: string;
+      state: "listening" | "transcribing" | "rewrite" | "idle";
+      key: string;
+      delay: number;
+    };
+
+    const scenes: Step[][] = [
+      // 1. Self-correction
+      [
+        { mode: "replace", text: "Let's meet", state: "listening", key: "Listening · Hold Right ⌥", delay: 750 },
+        { mode: "append", text: " Tuesday,", state: "listening", key: "Listening · Hold Right ⌥", delay: 850 },
+        { mode: "append", text: " actually make that", state: "listening", key: "Listening · Hold Right ⌥", delay: 950 },
+        { mode: "append", text: " Wednesday at three.", state: "listening", key: "Listening · Hold Right ⌥", delay: 950 },
+        { mode: "replace", text: "Let's meet Tuesday, actually make that Wednesday at three.", state: "transcribing", key: "Cleaning up…", delay: 750 },
+        { mode: "replace", text: "Let's meet Wednesday at 3.", state: "idle", key: "Done", delay: 3200 },
+      ],
+      // 2. Filler removal
+      [
+        { mode: "replace", text: "Um, can you send me", state: "listening", key: "Listening · Hold Right ⌥", delay: 800 },
+        { mode: "append", text: " the, uh,", state: "listening", key: "Listening · Hold Right ⌥", delay: 780 },
+        { mode: "append", text: " Q3 deck before Friday?", state: "listening", key: "Listening · Hold Right ⌥", delay: 950 },
+        { mode: "replace", text: "Um, can you send me the, uh, Q3 deck before Friday?", state: "transcribing", key: "Cleaning up…", delay: 750 },
+        { mode: "replace", text: "Can you send me the Q3 deck before Friday?", state: "idle", key: "Done", delay: 3200 },
+      ],
+      // 3. Selection rewrite (purple pill)
+      [
+        { mode: "highlight", text: "Could you possibly let me know whenever you get a chance?", state: "rewrite", key: "Rewrite · \"make this shorter\"", delay: 1700 },
+        { mode: "highlight", text: "Could you possibly let me know whenever you get a chance?", state: "transcribing", key: "Rewriting…", delay: 850 },
+        { mode: "replace", text: "Let me know when you can.", state: "idle", key: "Done", delay: 3200 },
+      ],
     ];
 
+    const textWrap = document.getElementById("demo-text");
     const out = document.getElementById("demo-output");
     const pill = document.getElementById("demo-pill");
     const keycap = document.getElementById("demo-keycap");
 
-    if (out && pill && keycap && !window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
-      let idx = 0;
-      const tick = () => {
-        const f = frames[idx];
-        out.textContent = f.text;
-        pill.setAttribute("data-state", f.state);
-        keycap.textContent = f.key;
-        idx = (idx + 1) % frames.length;
-        window.setTimeout(tick, f.delay);
+    if (textWrap && out && pill && keycap && !window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      let sceneIdx = 0;
+      let stepIdx = 0;
+
+      const renderStep = (step: Step) => {
+        pill.setAttribute("data-state", step.state);
+        keycap.textContent = step.key;
+
+        if (step.mode === "append") {
+          const span = document.createElement("span");
+          span.className = "demo-word";
+          span.textContent = step.text;
+          out.appendChild(span);
+          return;
+        }
+
+        if (step.mode === "highlight") {
+          out.innerHTML = "";
+          const span = document.createElement("span");
+          span.className = "demo-word demo-highlight";
+          span.textContent = step.text;
+          out.appendChild(span);
+          return;
+        }
+
+        // Cross-fade full replacements (cleanup result or new scene)
+        if (out.textContent === step.text) return;
+        textWrap.classList.add("is-fading");
+        window.setTimeout(() => {
+          out.innerHTML = "";
+          const span = document.createElement("span");
+          span.className = "demo-word";
+          span.textContent = step.text;
+          out.appendChild(span);
+          textWrap.classList.remove("is-fading");
+        }, 220);
       };
-      window.setTimeout(tick, 1400);
+
+      const next = () => {
+        const scene = scenes[sceneIdx];
+        const step = scene[stepIdx];
+        renderStep(step);
+
+        stepIdx += 1;
+        if (stepIdx >= scene.length) {
+          stepIdx = 0;
+          sceneIdx = (sceneIdx + 1) % scenes.length;
+        }
+        window.setTimeout(next, step.delay);
+      };
+
+      window.setTimeout(next, 1600);
     }
   </script>
 </Layout>
