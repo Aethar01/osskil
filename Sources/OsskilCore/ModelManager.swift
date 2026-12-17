@@ -29,6 +29,15 @@ public struct WhisperModelSpec: Identifiable, Hashable, Sendable {
             downloadURL: URL(string: "https://huggingface.co/ggml-org/parakeet-GGUF/resolve/main/ggml-parakeet-tdt-0.6b-v3-q4_k.bin")!
         ),
         WhisperModelSpec(
+            id: "parakeet-tdt-0.6b-v3-f16",
+            displayName: "Parakeet TDT 0.6B v3 (F16)",
+            engine: .parakeet,
+            filename: "ggml-parakeet-tdt-0.6b-v3-f16.bin",
+            sizeDescription: "~1.2 GB",
+            notes: "Full unquantized Parakeet precision",
+            downloadURL: URL(string: "https://huggingface.co/ggml-org/parakeet-GGUF/resolve/main/ggml-parakeet-tdt-0.6b-v3-f16.bin")!
+        ),
+        WhisperModelSpec(
             id: "large-v3-turbo-q5_0",
             displayName: "Whisper Large v3 Turbo (Q5_0)",
             engine: .whisper,
@@ -42,9 +51,18 @@ public struct WhisperModelSpec: Identifiable, Hashable, Sendable {
             displayName: "Whisper Large v3 Turbo (Q8_0)",
             engine: .whisper,
             filename: "ggml-large-v3-turbo-q8_0.bin",
-            sizeDescription: "~874 MB",
+            sizeDescription: "~833 MB",
             notes: "Higher precision Whisper turbo model",
             downloadURL: URL(string: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q8_0.bin")!
+        ),
+        WhisperModelSpec(
+            id: "large-v3-q5_0",
+            displayName: "Whisper Large v3 (Q5_0)",
+            engine: .whisper,
+            filename: "ggml-large-v3-q5_0.bin",
+            sizeDescription: "~1.03 GB",
+            notes: "Maximum accuracy for accents & 99 languages",
+            downloadURL: URL(string: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-q5_0.bin")!
         ),
         WhisperModelSpec(
             id: "small.en",
