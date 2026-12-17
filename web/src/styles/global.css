@@ -172,15 +172,48 @@ a {
 
 /* Interactive Demo Card */
 .demo-wrap {
-  margin: 48px auto 0;
+  margin: 44px auto 0;
   max-width: 660px;
+}
+
+.demo-tabs {
+  display: inline-flex;
+  gap: 6px;
+  padding: 4px;
+  margin-bottom: 14px;
+  border-radius: 10px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+}
+
+.demo-tab {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  padding: 5px 11px;
+  border-radius: 7px;
+  cursor: pointer;
+  transition: background 0.18s ease, color 0.18s ease;
+}
+
+.demo-tab:hover {
+  color: var(--text);
+}
+
+.demo-tab[aria-selected="true"] {
+  background: rgba(255, 255, 255, 0.09);
+  color: var(--text);
 }
 
 .demo-window {
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: 14px;
-  padding: 16px 20px 26px;
+  padding: 16px 20px 24px;
   text-align: left;
   box-shadow: 0 24px 64px rgba(0, 0, 0, 0.45);
 }
@@ -205,13 +238,32 @@ a {
 }
 
 .demo-keycap {
-  font-size: 11px;
+  font-size: 11.5px;
   color: var(--muted);
-  padding: 3px 8px;
+  padding: 3px 9px;
   border-radius: 6px;
   background: rgba(255, 255, 255, 0.05);
   border: 1px solid var(--border);
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  transition: color 0.25s ease, border-color 0.25s ease, background 0.25s ease;
+}
+
+.demo-keycap[data-state="listening"] {
+  color: #f4a4ac;
+  border-color: rgba(238, 109, 122, 0.3);
+  background: rgba(238, 109, 122, 0.08);
+}
+
+.demo-keycap[data-state="rewrite"] {
+  color: #d6b4fb;
+  border-color: rgba(184, 122, 242, 0.32);
+  background: rgba(184, 122, 242, 0.1);
+}
+
+.demo-keycap[data-state="transcribing"] {
+  color: #a4c9ec;
+  border-color: rgba(112, 168, 220, 0.3);
+  background: rgba(112, 168, 220, 0.08);
 }
 
 .demo-text {
@@ -220,7 +272,7 @@ a {
   line-height: 1.5;
   color: var(--text);
   letter-spacing: -0.01em;
-  transition: opacity 0.35s ease;
+  transition: opacity 0.28s ease;
 }
 
 .demo-text.is-fading {
@@ -232,10 +284,16 @@ a {
   animation: wordIn 0.42s ease forwards;
 }
 
-.demo-highlight {
-  background: rgba(184, 122, 242, 0.22);
+.demo-selection {
   border-radius: 4px;
   padding: 1px 4px;
+  margin: 0 -4px;
+  background: transparent;
+  transition: background 0.35s ease;
+}
+
+.demo-selection.is-selected {
+  background: rgba(184, 122, 242, 0.24);
 }
 
 .demo-caret {
