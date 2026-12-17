@@ -80,13 +80,16 @@ const features = [
         </div>
       </section>
 
-      <section class="section" id="features">
+      <section class="section feature-section" id="features">
         <h2 class="section-title">Built for daily dictation</h2>
-        <div class="feature-list">
+        <ul class="feature-rows">
           {features.map((title) => (
-            <div class="feature-chip">{title}</div>
+            <li>
+              <span class="feature-dot" aria-hidden="true"></span>
+              <span>{title}</span>
+            </li>
           ))}
-        </div>
+        </ul>
       </section>
 
       <section class="section" id="install">
