@@ -1,0 +1,177 @@
+---
+import Layout from "../layouts/Layout.astro";
+
+const REPO = "https://github.com/Aethar01/osskil";
+const RELEASES = `${REPO}/releases/latest`;
+
+const features = [
+  {
+    title: "Real-time streaming",
+    body: "Words appear and refine live at your cursor as you speak using minimal prefix diffs, with zero clipboard clutter.",
+  },
+  {
+    title: "Parakeet & Whisper on Metal",
+    body: "Runs NVIDIA Parakeet TDT v3 and Whisper models in-process on Apple Silicon GPU with automatic silence trimming.",
+  },
+  {
+    title: "Dictionary & auto-learn",
+    body: "Fix a misheard name or term right after dictating and Osskil learns the spelling automatically across your apps.",
+  },
+  {
+    title: "On-device cleanup & rewrite",
+    body: "Strips filler words and resolves self-corrections locally. Highlight text and hold your talk key to rewrite it in place.",
+  },
+  {
+    title: "Private by default",
+    body: "Audio never leaves your Mac. No accounts, no API keys, no telemetry, and no background cloud server.",
+  },
+  {
+    title: "Native macOS details",
+    body: "Hold Right Option without breaking modifier chords, pin your built-in mic to avoid Bluetooth headset mode, and undo with \"scratch that\".",
+  },
+];
+---
+
+<Layout
+  title="Osskil - Local speech to text for macOS"
+  description="Fast, private push-to-talk speech to text for macOS running Parakeet TDT and Whisper locally on Apple Silicon."
+>
+  <div class="container">
+    <header class="nav">
+      <a class="brand" href="#">
+        <span class="brand-mark" aria-hidden="true">
+          <span></span><span></span><span></span><span></span><span></span>
+        </span>
+        <span>Osskil</span>
+      </a>
+      <nav class="nav-links">
+        <a href="#features">Features</a>
+        <a href="#install">Install</a>
+        <a href={REPO} target="_blank" rel="noreferrer">GitHub</a>
+      </nav>
+    </header>
+
+    <main>
+      <section class="hero">
+        <h1>Local speech to text for macOS.</h1>
+        <p>
+          Hold a key, speak, and text streams straight to your cursor. Runs on
+          Apple Silicon with Parakeet and Whisper.
+        </p>
+
+        <div class="cta-row">
+          <a class="btn btn-primary" href={RELEASES} target="_blank" rel="noreferrer">
+            Download DMG
+          </a>
+          <a class="btn btn-secondary" href={REPO} target="_blank" rel="noreferrer">
+            View on GitHub
+          </a>
+        </div>
+
+        <div class="meta-line">Apple Silicon · macOS 14+ · Free &amp; MIT Licensed</div>
+
+        <div class="demo-wrap">
+          <div class="demo-window">
+            <div class="demo-bar">
+              <div class="traffic-lights" aria-hidden="true">
+                <span></span><span></span><span></span>
+              </div>
+              <span class="demo-keycap" id="demo-keycap">Hold Right ⌥</span>
+            </div>
+            <div class="demo-text">
+              <span id="demo-output">Ship the release build on Wednesday.</span><span class="demo-caret"></span>
+            </div>
+            <div class="demo-pill-row">
+              <div class="pill" id="demo-pill" data-state="listening" aria-label="Waveform status">
+                <span class="pill-bar"></span>
+                <span class="pill-bar"></span>
+                <span class="pill-bar"></span>
+                <span class="pill-bar"></span>
+                <span class="pill-bar"></span>
+                <span class="pill-bar"></span>
+                <span class="pill-bar"></span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="section" id="features">
+        <h2 class="section-title">Built for daily dictation</h2>
+        <div class="grid">
+          {features.map((f) => (
+            <article class="card">
+              <h3>{f.title}</h3>
+              <p>{f.body}</p>
+            </article>
+          ))}
+        </div>
+      </section>
+
+      <section class="section" id="install">
+        <h2 class="section-title">Up and running in a minute</h2>
+        <div class="steps">
+          <div class="step">
+            <span class="step-num">01</span>
+            <h3>Download Osskil</h3>
+            <p>Grab the latest DMG from GitHub Releases and drop Osskil into Applications.</p>
+          </div>
+          <div class="step">
+            <span class="step-num">02</span>
+            <h3>Pick a model</h3>
+            <p>Grant Accessibility and Microphone access, then click Download on Parakeet TDT v3.</p>
+          </div>
+          <div class="step">
+            <span class="step-num">03</span>
+            <h3>Hold &amp; speak</h3>
+            <p>Hold Right Option in any app to dictate live, or press Option+Shift+Space hands-free.</p>
+          </div>
+        </div>
+
+        <pre class="code-box"><code># Or build from source
+brew install whisper-cpp
+git clone https://github.com/Aethar01/osskil.git
+cd osskil &amp;&amp; ./scripts/bundle.sh --install</code></pre>
+      </section>
+    </main>
+
+    <footer class="footer">
+      <span>Osskil</span>
+      <div class="footer-links">
+        <a href={RELEASES} target="_blank" rel="noreferrer">Releases</a>
+        <a href={REPO} target="_blank" rel="noreferrer">Source</a>
+        <a href={`${REPO}/blob/main/LICENSE`} target="_blank" rel="noreferrer">MIT License</a>
+      </div>
+    </footer>
+  </div>
+
+  <script>
+    const frames = [
+      { text: "Let's meet", state: "listening", key: "Hold Right ⌥", delay: 420 },
+      { text: "Let's meet Tuesday,", state: "listening", key: "Hold Right ⌥", delay: 520 },
+      { text: "Let's meet Tuesday, actually make that", state: "listening", key: "Hold Right ⌥", delay: 580 },
+      { text: "Let's meet Tuesday, actually make that Wednesday.", state: "listening", key: "Hold Right ⌥", delay: 750 },
+      { text: "Let's meet Wednesday.", state: "done", key: "Cleaned on-device", delay: 1900 },
+      { text: "Let's ship Osskil", state: "listening", key: "Hold Right ⌥", delay: 500 },
+      { text: "Let's ship Osskil v0.1", state: "listening", key: "Hold Right ⌥", delay: 520 },
+      { text: "Let's ship Osskil v0.1 today.", state: "done", key: "Parakeet TDT · 64ms", delay: 2000 },
+    ];
+
+    const out = document.getElementById("demo-output");
+    const pill = document.getElementById("demo-pill");
+    const keycap = document.getElementById("demo-keycap");
+
+    if (out && pill && keycap && !window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      let idx = 0;
+      const tick = () => {
+        const f = frames[idx];
+        out.textContent = f.text;
+        pill.setAttribute("data-state", f.state);
+        keycap.textContent = f.key;
+        idx = (idx + 1) % frames.length;
+        window.setTimeout(tick, f.delay);
+      };
+      window.setTimeout(tick, 1400);
+    }
+  </script>
+</Layout>
