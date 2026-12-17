@@ -1,0 +1,121 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build & Publish Release (macOS arm64)
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Resolve version
+        id: version
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          VERSION="${TAG#v}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Install whisper-cpp
+        run: |
+          brew update
+          brew install whisper-cpp
+
+      - name: Run tests
+        run: swift test
+
+      - name: Import signing certificate (optional)
+        id: signing
+        env:
+          CERT_B64: ${{ secrets.APPLE_SIGNING_CERT_BASE64 }}
+          CERT_PASS: ${{ secrets.APPLE_SIGNING_CERT_PASSWORD }}
+        run: |
+          if [[ -z "$CERT_B64" || -z "$CERT_PASS" ]]; then
+            echo "mode=adhoc" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          KEYCHAIN_PATH="$RUNNER_TEMP/osskil-signing.keychain-db"
+          KEYCHAIN_PASS="$(uuidgen)"
+          CERT_PATH="$RUNNER_TEMP/certificate.p12"
+
+          echo "$CERT_B64" | base64 --decode > "$CERT_PATH"
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security import "$CERT_PATH" -P "$CERT_PASS" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security list-keychain -d user -s "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+
+          IDENTITY="$(security find-identity -v -p codesigning "$KEYCHAIN_PATH" | awk -F'"' '/Developer ID Application:/ {print $2; exit}')"
+          if [[ -z "$IDENTITY" ]]; then
+            echo "No Developer ID Application identity found in certificate." >&2
+            exit 1
+          fi
+
+          echo "mode=developer-id" >> "$GITHUB_OUTPUT"
+          echo "identity=$IDENTITY" >> "$GITHUB_OUTPUT"
+
+      - name: Build Osskil.app and DMG
+        run: |
+          ARGS=("--version=${{ steps.version.outputs.version }}" "--build=${{ github.run_number }}")
+          if [[ "${{ steps.signing.outputs.mode }}" == "developer-id" ]]; then
+            ARGS+=("--sign=${{ steps.signing.outputs.identity }}" "--timestamp")
+          else
+            ARGS+=("--adhoc")
+          fi
+          ./scripts/release-dmg.sh "${ARGS[@]}"
+
+      - name: Notarize DMG (optional)
+        if: steps.signing.outputs.mode == 'developer-id'
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          if [[ -z "$APPLE_ID" || -z "$APPLE_APP_PASSWORD" || -z "$APPLE_TEAM_ID" ]]; then
+            echo "Skipping notarization (Apple notarization secrets not configured)."
+            exit 0
+          fi
+          xcrun notarytool submit build/Osskil.dmg \
+            --apple-id "$APPLE_ID" \
+            --password "$APPLE_APP_PASSWORD" \
+            --team-id "$APPLE_TEAM_ID" \
+            --wait
+          xcrun stapler staple build/Osskil.dmg
+
+      - name: Prepare release artifacts
+        run: |
+          TAG="${{ steps.version.outputs.tag }}"
+          mkdir -p dist
+          cp build/Osskil.dmg "dist/Osskil-${TAG}-arm64.dmg"
+          ditto -c -k --sequesterRsrc --keepParent build/Osskil.app "dist/Osskil-${TAG}-arm64.zip"
+          (cd dist && shasum -a 256 "Osskil-${TAG}-arm64.dmg" "Osskil-${TAG}-arm64.zip" > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.version.outputs.tag }}"
+          gh release create "$TAG" \
+            "dist/Osskil-${TAG}-arm64.dmg" \
+            "dist/Osskil-${TAG}-arm64.zip" \
+            "dist/SHA256SUMS.txt" \
+            --title "Osskil $TAG" \
+            --generate-notes

@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    name: Build & Test (macOS arm64)
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install whisper-cpp
+        run: |
+          brew update
+          brew install whisper-cpp
+
+      - name: Build
+        run: swift build
+
+      - name: Test
+        run: swift test
+
+      - name: Bundle & verify app
+        run: |
+          ./scripts/bundle.sh --adhoc
+          if otool -L build/Osskil.app/Contents/MacOS/Osskil build/Osskil.app/Contents/Frameworks/*.dylib build/Osskil.app/Contents/Frameworks/ggml/*.so | grep -q "/opt/homebrew"; then
+            echo "Found unbundled Homebrew dylib references!" >&2
+            exit 1
+          fi
