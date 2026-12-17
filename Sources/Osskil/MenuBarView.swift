@@ -5,11 +5,8 @@ import SwiftUI
 struct MenuBarView: View {
     @ObservedObject var controller: DictationController
     @ObservedObject var settings: SettingsStore
-    @ObservedObject var history: HistoryStore
     @ObservedObject var updater: UpdateManager
     let openSettings: (SettingsTab?) -> Void
-
-    @State private var copiedID: UUID?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -125,28 +122,6 @@ struct MenuBarView: View {
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
-
-            if !history.records.isEmpty {
-                Divider().opacity(0.55)
-
-                VStack(spacing: 2) {
-                    ForEach(history.records.prefix(3)) { record in
-                        PopoverRecentRow(
-                            record: record,
-                            justCopied: copiedID == record.id
-                        ) {
-                            controller.copyRecord(record)
-                            copiedID = record.id
-                            Task {
-                                try? await Task.sleep(for: .seconds(1))
-                                if copiedID == record.id { copiedID = nil }
-                            }
-                        }
-                    }
-                }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 6)
-            }
 
             Divider().opacity(0.55)
 
@@ -302,44 +277,6 @@ struct MenuBarView: View {
             return settings.toggleShortcut.displayString
         }
         return nil
-    }
-}
-
-private struct PopoverRecentRow: View {
-    let record: TranscriptRecord
-    let justCopied: Bool
-    let action: () -> Void
-
-    @State private var isHovered = false
-
-    var body: some View {
-        Button(action: action) {
-            HStack(spacing: 8) {
-                Text(record.text)
-                    .font(.caption)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                Spacer(minLength: 4)
-                if justCopied {
-                    Image(systemName: "checkmark")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(OsskilTheme.mint)
-                } else if isHovered {
-                    Image(systemName: "doc.on.doc")
-                        .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
-                }
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 5)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(isHovered ? Color.primary.opacity(0.07) : Color.clear)
-            )
-        }
-        .buttonStyle(.plain)
-        .onHover { isHovered = $0 }
     }
 }
 
