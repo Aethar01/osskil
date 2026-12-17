@@ -113,35 +113,19 @@ struct MenuBarView: View {
 
             Divider().opacity(0.55)
 
-            VStack(spacing: 8) {
-                HStack {
-                    Image(systemName: "mic")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .frame(width: 16)
-                    Picker("", selection: $settings.inputDeviceName) {
-                        Text("System Default").tag(SettingsStore.systemDefaultDevice)
-                        ForEach(controller.availableDevices) { device in
-                            Text(device.name).tag(device.name)
-                        }
+            HStack {
+                Image(systemName: "mic")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(width: 16)
+                Picker("", selection: $settings.inputDeviceName) {
+                    Text("System Default").tag(SettingsStore.systemDefaultDevice)
+                    ForEach(controller.availableDevices) { device in
+                        Text(device.name).tag(device.name)
                     }
-                    .labelsHidden()
-                    .controlSize(.small)
                 }
-
-                HStack {
-                    Image(systemName: "text.badge.checkmark")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .frame(width: 16)
-                    Picker("", selection: $settings.cleanupBackend) {
-                        ForEach(CleanupBackend.allCases) { backend in
-                            Text(backend.shortName).tag(backend)
-                        }
-                    }
-                    .labelsHidden()
-                    .controlSize(.small)
-                }
+                .labelsHidden()
+                .controlSize(.small)
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
@@ -301,17 +285,6 @@ private extension HoldKeyOption {
         case .rightControl: "R⌃"
         case .rightShift: "R⇧"
         case .fnKey: "Fn"
-        }
-    }
-}
-
-private extension CleanupBackend {
-    var shortName: String {
-        switch self {
-        case .appleIntelligence: "Apple On-Device"
-        case .localLLM: "Local LLM"
-        case .rulesOnly: "Rules Only"
-        case .off: "Off"
         }
     }
 }
