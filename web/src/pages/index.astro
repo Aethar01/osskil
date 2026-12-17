@@ -73,6 +73,7 @@ const features = [
 
         <div class="demo-wrap">
           <div class="demo-tabs" role="tablist" aria-label="Dictation examples">
+            <span class="demo-tab-indicator" id="demo-tab-indicator" aria-hidden="true"></span>
             <button class="demo-tab" role="tab" aria-selected="true" data-scene="0">Self-correction</button>
             <button class="demo-tab" role="tab" aria-selected="false" data-scene="1">Filler cleanup</button>
             <button class="demo-tab" role="tab" aria-selected="false" data-scene="2">Selection rewrite</button>
@@ -193,7 +194,22 @@ cd osskil &amp;&amp; ./scripts/bundle.sh --install</code></pre>
     const caret = document.getElementById("demo-caret");
     const pill = document.getElementById("demo-pill");
     const keycap = document.getElementById("demo-keycap");
+    const indicator = document.getElementById("demo-tab-indicator");
     const tabs = Array.from(document.querySelectorAll<HTMLButtonElement>(".demo-tab"));
+
+    const moveIndicator = (index: number, instant = false) => {
+      const active = tabs[index];
+      if (!indicator || !active) return;
+      if (instant) indicator.style.transition = "none";
+      indicator.style.width = `${active.offsetWidth}px`;
+      indicator.style.transform = `translateX(${active.offsetLeft}px)`;
+      if (instant) {
+        indicator.getBoundingClientRect();
+        indicator.style.transition = "";
+      }
+    };
+
+    moveIndicator(0, true);
 
     if (textWrap && out && caret && pill && keycap && !window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
       let sceneIdx = 0;
@@ -203,7 +219,10 @@ cd osskil &amp;&amp; ./scripts/bundle.sh --install</code></pre>
 
       const setActiveTab = (index: number) => {
         tabs.forEach((tab, i) => tab.setAttribute("aria-selected", i === index ? "true" : "false"));
+        moveIndicator(index);
       };
+
+      window.addEventListener("resize", () => moveIndicator(sceneIdx, true));
 
       const setStatus = (state: Step["state"], key: string) => {
         pill.setAttribute("data-state", state);

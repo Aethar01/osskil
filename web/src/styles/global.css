@@ -177,6 +177,7 @@ a {
 }
 
 .demo-tabs {
+  position: relative;
   display: inline-flex;
   gap: 6px;
   padding: 4px;
@@ -186,7 +187,21 @@ a {
   border: 1px solid var(--border);
 }
 
+.demo-tab-indicator {
+  position: absolute;
+  top: 4px;
+  left: 0;
+  height: calc(100% - 8px);
+  border-radius: 7px;
+  background: rgba(255, 255, 255, 0.09);
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  pointer-events: none;
+  transition: transform 0.32s cubic-bezier(0.22, 1, 0.36, 1), width 0.32s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
 .demo-tab {
+  position: relative;
+  z-index: 1;
   appearance: none;
   border: none;
   background: transparent;
@@ -197,7 +212,7 @@ a {
   padding: 5px 11px;
   border-radius: 7px;
   cursor: pointer;
-  transition: background 0.18s ease, color 0.18s ease;
+  transition: color 0.2s ease;
 }
 
 .demo-tab:hover {
@@ -205,7 +220,6 @@ a {
 }
 
 .demo-tab[aria-selected="true"] {
-  background: rgba(255, 255, 255, 0.09);
   color: var(--text);
 }
 
