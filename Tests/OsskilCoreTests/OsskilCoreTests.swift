@@ -291,6 +291,20 @@ struct RuleBasedCleanupTests {
             original: "Hello, my name is Elliot."
         )
         #expect(validCleanup == "Hello, my name is Elliott.")
+
+        // Rejects silent trailing truncation when no filler/self-correction cue was spoken.
+        let truncated = TextCleanupEngine.sanitizeCleanupOutput(
+            "Please send me the deck.",
+            original: "Please send me the deck before Friday afternoon."
+        )
+        #expect(truncated == nil)
+
+        // Still allows genuine self-corrections that shorten the sentence.
+        let selfCorrected = TextCleanupEngine.sanitizeCleanupOutput(
+            "Let's meet Wednesday.",
+            original: "Let's meet Tuesday, actually make that Wednesday."
+        )
+        #expect(selfCorrected == "Let's meet Wednesday.")
     }
 }
 

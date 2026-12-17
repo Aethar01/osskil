@@ -529,20 +529,9 @@ public final class DictationController: ObservableObject {
         let finalStabilizer = stabilizer
         stabilizer.reset()
 
-        let samples = recorder.stop()
-        mediaDucking.resumeIfPausedByUs()
-
         let elapsed = recordingStartedAt.map { Date().timeIntervalSince($0) } ?? 0
         recordingStartedAt = nil
         audioLevel = 0
-
-        guard !samples.isEmpty else {
-            finishIdle()
-            if alreadyStreamed.isEmpty {
-                showNotice("No audio captured (check mic)")
-            }
-            return
-        }
 
         if settings.enableSoundEffects {
             soundFeedback.play(.stop)
@@ -582,12 +571,33 @@ public final class DictationController: ObservableObject {
         let vocabTerms = vocabulary.entries.map(\.replacement) + extraPromptTerms
         let protectedWords = Set((vocabTerms + contextHints).map { $0.lowercased() })
 
-        let tailOffset = min(finalStabilizer.committedSampleOffset, samples.count)
-        let tailSamples = tailOffset > 0 ? Array(samples[tailOffset...]) : samples
-
         transcriptionTask?.cancel()
         transcriptionTask = Task { [weak self] in
             guard let self else { return }
+
+            // Brief 160ms trailing capture buffer so final syllables spoken right as the key
+            // is released finish arriving through CoreAudio before stopping the recorder.
+            try? await Task.sleep(for: .milliseconds(160))
+            guard !Task.isCancelled, self.phase == .transcribing else {
+                self.recorder.stopAndDiscard()
+                self.mediaDucking.resumeIfPausedByUs()
+                return
+            }
+
+            let samples = self.recorder.stop()
+            self.mediaDucking.resumeIfPausedByUs()
+
+            guard !samples.isEmpty else {
+                self.finishIdle()
+                if alreadyStreamed.isEmpty {
+                    self.showNotice("No audio captured (check mic)")
+                }
+                return
+            }
+
+            let tailOffset = min(finalStabilizer.committedSampleOffset, samples.count)
+            let tailSamples = tailOffset > 0 ? Array(samples[tailOffset...]) : samples
+
             do {
                 let tailRaw = tailSamples.isEmpty
                     ? ""

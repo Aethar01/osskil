@@ -8,8 +8,9 @@ public enum AudioTrimmer {
         _ samples: [Float],
         sampleRate: Int = 16_000,
         frameMs: Int = 20,
-        energyThreshold: Float = 0.006,
-        paddingMs: Int = 140,
+        energyThreshold: Float = 0.0025,
+        leadingPaddingMs: Int = 160,
+        trailingPaddingMs: Int = 340,
         maxInternalSilenceMs: Int = 900
     ) -> [Float] {
         let frameSize = max(1, (sampleRate * frameMs) / 1000)
@@ -36,8 +37,8 @@ public enum AudioTrimmer {
             return []
         }
 
-        // Adaptive threshold: stays sensitive to quiet voices while filtering steady room floor.
-        let threshold = min(energyThreshold, max(0.0015, maxRMS * 0.12))
+        // Gentle adaptive floor so quiet trailing words/consonants are preserved.
+        let threshold = min(energyThreshold, max(0.001, maxRMS * 0.06))
         let isSpeech = frameRMS.map { $0 >= threshold }
 
         guard let firstSpeech = isSpeech.firstIndex(of: true),
@@ -45,10 +46,11 @@ public enum AudioTrimmer {
             return []
         }
 
-        let padFrames = max(1, paddingMs / frameMs)
-        let startFrame = max(0, firstSpeech - padFrames)
-        let endFrame = min(numFrames - 1, lastSpeech + padFrames)
-        let maxSilentFrames = max(padFrames * 2, maxInternalSilenceMs / frameMs)
+        let leadPadFrames = max(1, leadingPaddingMs / frameMs)
+        let trailPadFrames = max(1, trailingPaddingMs / frameMs)
+        let startFrame = max(0, firstSpeech - leadPadFrames)
+        let endFrame = min(numFrames - 1, lastSpeech + trailPadFrames)
+        let maxSilentFrames = max(leadPadFrames * 2, maxInternalSilenceMs / frameMs)
 
         var output: [Float] = []
         output.reserveCapacity((endFrame - startFrame + 1) * frameSize)

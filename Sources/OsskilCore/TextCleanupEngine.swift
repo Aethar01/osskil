@@ -238,7 +238,8 @@ public enum TextCleanupEngine {
             "Clean up dictated speech into ready-to-paste text.",
             "Output ONLY the cleaned text with zero commentary, quotes, or preamble.",
             "NEVER add words, names, surnames, or facts that were not spoken in the input.",
-            "Preserve the speaker's exact meaning, tone, and technical terminology.",
+            "NEVER drop, summarize, or omit words from the end of the sentence unless they are explicit filler words or part of a self-correction.",
+            "Preserve the speaker's exact meaning, wording, and technical terminology.",
         ]
 
         if config.removeFillers {
@@ -403,6 +404,22 @@ public enum TextCleanupEngine {
         if newWords.count > origWords.count {
             return nil
         }
+
+        // Guard against small LLMs silently truncating or summarizing the end of a sentence
+        // when there were no explicit self-correction or filler cues in the input.
+        let origLower = original.lowercased()
+        let hasCorrectionOrFillerCue = [
+            "actually", "wait", "i mean", "sorry", "scratch", "rather", "instead",
+            " um", " uh", "um,", "uh,", "you know", "like,",
+        ].contains { origLower.contains($0) }
+
+        if !hasCorrectionOrFillerCue && origWords.count >= 4 {
+            let dropped = origWords.count - newWords.count
+            if dropped >= 2 || Double(newWords.count) < Double(origWords.count) * 0.8 {
+                return nil
+            }
+        }
+
         if original.count > 20 && Double(stripped.count) > Double(original.count) * 1.4 + 24 {
             return nil
         }
