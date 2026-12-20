@@ -112,12 +112,11 @@ jobs:
 
       - name: Notify Homebrew tap (optional)
         env:
-          TAP_TOKEN: ${{ secrets.TAP_REPO_TOKEN }}
+          GH_TOKEN: ${{ secrets.TAP_REPO_TOKEN }}
         run: |
-          if [[ -z "$TAP_TOKEN" ]]; then
+          if [[ -z "$GH_TOKEN" ]]; then
             echo "TAP_REPO_TOKEN not set; Aethar01/homebrew-tap will pick up this release on its hourly schedule."
             exit 0
           fi
           gh api repos/Aethar01/homebrew-tap/dispatches \
-            -f event_type=osskil-release \
-            --header "Authorization: Bearer $TAP_TOKEN"
+            -f event_type=osskil-release
