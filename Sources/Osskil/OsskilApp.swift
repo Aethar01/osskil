@@ -61,17 +61,36 @@ struct OsskilApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @StateObject private var controller: DictationController
     private let settingsWindow = SettingsWindowController()
+    private let onboardingWindow = OnboardingWindowController()
 
     init() {
         let controller = DictationController()
         _controller = StateObject(wrappedValue: controller)
 
         let settingsWindow = self.settingsWindow
+        let onboardingWindow = self.onboardingWindow
+        settingsWindow.onShowOnboarding = { [weak controller] in
+            guard let controller else { return }
+            onboardingWindow.show(controller: controller)
+        }
+
         appDelegate.onLaunchComplete = { [weak controller] in
             guard let controller else { return }
-            if !controller.accessibilityTrusted || !controller.microphoneAuthorized {
+            let missingPermissions = !controller.accessibilityTrusted || !controller.microphoneAuthorized
+            let missingModel: Bool = {
+                if case .missing = controller.modelState { return true }
+                return false
+            }()
+
+            if !controller.settings.hasCompletedOnboarding {
+                if missingPermissions || missingModel {
+                    onboardingWindow.show(controller: controller)
+                } else {
+                    controller.settings.hasCompletedOnboarding = true
+                }
+            } else if missingPermissions {
                 settingsWindow.show(controller: controller, tab: .general)
-            } else if case .missing = controller.modelState {
+            } else if missingModel {
                 settingsWindow.show(controller: controller, tab: .models)
             }
         }

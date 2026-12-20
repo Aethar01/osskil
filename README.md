@@ -4,11 +4,17 @@ Local speech-to-text for macOS. Hold a key, speak, and text streams straight to 
 
 ## Install
 
-[Download Osskil (DMG)](https://github.com/Aethar01/osskil/releases/latest/download/Osskil-arm64.dmg)
+**Homebrew (recommended):**
 
-Drag **Osskil** into `/Applications`, open it, grant Accessibility and Microphone access, and download a model (Parakeet TDT v3 is recommended).
+```bash
+brew install --cask aethar01/tap/osskil
+```
 
-If macOS blocks the first launch, go to **System Settings -> Privacy & Security -> Open Anyway**, or run `xattr -cr /Applications/Osskil.app`.
+Or download directly: [Download Osskil (DMG)](https://github.com/Aethar01/osskil/releases/latest/download/Osskil-arm64.dmg)
+
+Open **Osskil** and follow the 60-second setup guide to grant Microphone & Accessibility access and download a speech model (Parakeet TDT v3 is recommended).
+
+If macOS blocks an unsigned build on first launch, go to **System Settings -> Privacy & Security -> Open Anyway**, or run `xattr -cr /Applications/Osskil.app`.
 
 ## Shortcuts
 

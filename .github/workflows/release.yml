@@ -71,33 +71,24 @@ jobs:
           echo "mode=developer-id" >> "$GITHUB_OUTPUT"
           echo "identity=$IDENTITY" >> "$GITHUB_OUTPUT"
 
-      - name: Build Osskil.app and DMG
-        run: |
-          ARGS=("--version=${{ steps.version.outputs.version }}" "--build=${{ github.run_number }}")
-          if [[ "${{ steps.signing.outputs.mode }}" == "developer-id" ]]; then
-            ARGS+=("--sign=${{ steps.signing.outputs.identity }}" "--timestamp")
-          else
-            ARGS+=("--adhoc")
-          fi
-          ./scripts/release-dmg.sh "${ARGS[@]}"
-
-      - name: Notarize DMG (optional)
-        if: steps.signing.outputs.mode == 'developer-id'
+      - name: Build, Sign & Notarize Osskil.app and DMG
         env:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
-          if [[ -z "$APPLE_ID" || -z "$APPLE_APP_PASSWORD" || -z "$APPLE_TEAM_ID" ]]; then
-            echo "Skipping notarization (Apple notarization secrets not configured)."
-            exit 0
+          ARGS=("--version=${{ steps.version.outputs.version }}" "--build=${{ github.run_number }}")
+          if [[ "${{ steps.signing.outputs.mode }}" == "developer-id" ]]; then
+            ARGS+=("--sign=${{ steps.signing.outputs.identity }}" "--timestamp")
+            if [[ -n "$APPLE_ID" && -n "$APPLE_APP_PASSWORD" && -n "$APPLE_TEAM_ID" ]]; then
+              ARGS+=("--notarize")
+            else
+              echo "Skipping notarization (Apple notarization secrets not configured)."
+            fi
+          else
+            ARGS+=("--adhoc")
           fi
-          xcrun notarytool submit build/Osskil.dmg \
-            --apple-id "$APPLE_ID" \
-            --password "$APPLE_APP_PASSWORD" \
-            --team-id "$APPLE_TEAM_ID" \
-            --wait
-          xcrun stapler staple build/Osskil.dmg
+          ./scripts/release-dmg.sh "${ARGS[@]}"
 
       - name: Prepare release artifacts
         run: |
@@ -118,3 +109,15 @@ jobs:
             "dist/SHA256SUMS.txt" \
             --title "Osskil $TAG" \
             --generate-notes
+
+      - name: Notify Homebrew tap (optional)
+        env:
+          TAP_TOKEN: ${{ secrets.TAP_REPO_TOKEN }}
+        run: |
+          if [[ -z "$TAP_TOKEN" ]]; then
+            echo "TAP_REPO_TOKEN not set; Aethar01/homebrew-tap will pick up this release on its hourly schedule."
+            exit 0
+          fi
+          gh api repos/Aethar01/homebrew-tap/dispatches \
+            -f event_type=osskil-release \
+            --header "Authorization: Bearer $TAP_TOKEN"

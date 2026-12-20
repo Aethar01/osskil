@@ -8,10 +8,10 @@ const DIRECT_DMG = `${REPO}/releases/latest/download/Osskil-arm64.dmg`;
 const features = [
   "Real-time streaming",
   "Parakeet & Whisper on Metal",
-  "Dictionary & auto-learn",
-  "On-device cleanup & rewrite",
-  "Voice snippets & undo",
-  "Private",
+  "Phonetic & code context",
+  "Local & cloud AI cleanup",
+  "Intent-based voice commands",
+  "Private & MIT licensed",
 ];
 ---
 
@@ -97,22 +97,25 @@ const features = [
         <div class="steps">
           <div class="step">
             <span class="step-num">01</span>
-            <h3>Download Osskil</h3>
-            <p>Grab the latest DMG from GitHub Releases and drop Osskil into Applications.</p>
+            <h3>Install Osskil</h3>
+            <p>Install via Homebrew or grab the latest DMG from GitHub Releases.</p>
           </div>
           <div class="step">
             <span class="step-num">02</span>
-            <h3>Pick a model</h3>
-            <p>Grant Accessibility and Microphone access, then click Download on Parakeet TDT v3.</p>
+            <h3>60-second setup</h3>
+            <p>Follow the guided setup to grant permissions and download Parakeet TDT v3.</p>
           </div>
           <div class="step">
             <span class="step-num">03</span>
             <h3>Hold &amp; speak</h3>
-            <p>Hold Right Option in any app to dictate live, or press Option+Shift+Space hands-free.</p>
+            <p>Hold Right Option in any app to dictate live, rewrite selections, or use natural voice commands.</p>
           </div>
         </div>
 
-        <pre class="code-box"><code># Or build from source
+        <pre class="code-box"><code># Install with Homebrew (recommended)
+brew install --cask aethar01/tap/osskil
+
+# Or build from source
 brew install whisper-cpp
 git clone https://github.com/Aethar01/osskil.git
 cd osskil &amp;&amp; ./scripts/bundle.sh --install</code></pre>

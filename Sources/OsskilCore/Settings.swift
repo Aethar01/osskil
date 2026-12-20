@@ -210,6 +210,52 @@ public enum TextInsertionMode: String, CaseIterable, Identifiable, Codable, Send
     }
 }
 
+/// Stores sensitive credentials (such as LLM API keys) in a `0600`-permissioned file
+/// inside Application Support rather than UserDefaults, avoiding macOS Keychain prompt spam
+/// on ad-hoc developer builds.
+public enum SecretStore {
+    public static var defaultFileURL: URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+        return base.appendingPathComponent("Osskil/secrets.json")
+    }
+
+    public static func read(key: String, fileURL: URL = defaultFileURL) -> String {
+        guard FileManager.default.fileExists(atPath: fileURL.path),
+              let data = try? Data(contentsOf: fileURL),
+              let dict = try? JSONDecoder().decode([String: String].self, from: data) else {
+            return ""
+        }
+        return dict[key] ?? ""
+    }
+
+    public static func write(key: String, value: String, fileURL: URL = defaultFileURL) {
+        var dict: [String: String] = [:]
+        if FileManager.default.fileExists(atPath: fileURL.path),
+           let data = try? Data(contentsOf: fileURL),
+           let existing = try? JSONDecoder().decode([String: String].self, from: data) {
+            dict = existing
+        }
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            dict.removeValue(forKey: key)
+        } else {
+            dict[key] = trimmed
+        }
+
+        do {
+            try FileManager.default.createDirectory(
+                at: fileURL.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            let data = try JSONEncoder().encode(dict)
+            try data.write(to: fileURL, options: .atomic)
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
+        } catch {
+            // Non-fatal persistence failure.
+        }
+    }
+}
+
 @MainActor
 public final class SettingsStore: ObservableObject {
     public static let systemDefaultDevice = "default"
@@ -232,19 +278,26 @@ public final class SettingsStore: ObservableObject {
         static let removeFillers = "osskil.removeFillers"
         static let resolveSelfCorrections = "osskil.resolveSelfCorrections"
         static let formatLists = "osskil.formatLists"
+        static let llmProviderPreset = "osskil.llmProviderPreset"
         static let localLLMEndpoint = "osskil.localLLMEndpoint"
         static let localLLMModel = "osskil.localLLMModel"
         static let enableSmartSpacing = "osskil.enableSmartSpacing"
         static let enablePerAppStyle = "osskil.enablePerAppStyle"
         static let enableContextPrompt = "osskil.enableContextPrompt"
+        static let enableDevContext = "osskil.enableDevContext"
+        static let enablePhoneticMatching = "osskil.enablePhoneticMatching"
+        static let enableVoiceCommands = "osskil.enableVoiceCommands"
         static let enableSelectionRewrite = "osskil.enableSelectionRewrite"
         static let enableVADTrimming = "osskil.enableVADTrimming"
         static let autoPauseMedia = "osskil.autoPauseMedia"
         static let enableSoundEffects = "osskil.enableSoundEffects"
         static let enableLiveStreaming = "osskil.enableLiveStreaming"
+        static let hasCompletedOnboarding = "osskil.hasCompletedOnboarding"
     }
 
+    private static let apiKeySecretKey = "llm_api_key"
     private let defaults: UserDefaults
+    private let secretsFileURL: URL
 
     @Published public var holdKey: HoldKeyOption {
         didSet { defaults.set(holdKey.rawValue, forKey: Keys.holdKey) }
@@ -321,12 +374,20 @@ public final class SettingsStore: ObservableObject {
         didSet { defaults.set(formatLists, forKey: Keys.formatLists) }
     }
 
+    @Published public var llmProviderPreset: LLMProviderPreset {
+        didSet { defaults.set(llmProviderPreset.rawValue, forKey: Keys.llmProviderPreset) }
+    }
+
     @Published public var localLLMEndpoint: String {
         didSet { defaults.set(localLLMEndpoint, forKey: Keys.localLLMEndpoint) }
     }
 
     @Published public var localLLMModel: String {
         didSet { defaults.set(localLLMModel, forKey: Keys.localLLMModel) }
+    }
+
+    @Published public var localLLMAPIKey: String {
+        didSet { SecretStore.write(key: Self.apiKeySecretKey, value: localLLMAPIKey, fileURL: secretsFileURL) }
     }
 
     @Published public var enableSmartSpacing: Bool {
@@ -339,6 +400,18 @@ public final class SettingsStore: ObservableObject {
 
     @Published public var enableContextPrompt: Bool {
         didSet { defaults.set(enableContextPrompt, forKey: Keys.enableContextPrompt) }
+    }
+
+    @Published public var enableDevContext: Bool {
+        didSet { defaults.set(enableDevContext, forKey: Keys.enableDevContext) }
+    }
+
+    @Published public var enablePhoneticMatching: Bool {
+        didSet { defaults.set(enablePhoneticMatching, forKey: Keys.enablePhoneticMatching) }
+    }
+
+    @Published public var enableVoiceCommands: Bool {
+        didSet { defaults.set(enableVoiceCommands, forKey: Keys.enableVoiceCommands) }
     }
 
     @Published public var enableSelectionRewrite: Bool {
@@ -361,6 +434,18 @@ public final class SettingsStore: ObservableObject {
         didSet { defaults.set(enableLiveStreaming, forKey: Keys.enableLiveStreaming) }
     }
 
+    @Published public var hasCompletedOnboarding: Bool {
+        didSet { defaults.set(hasCompletedOnboarding, forKey: Keys.hasCompletedOnboarding) }
+    }
+
+    public func applyProviderPreset(_ preset: LLMProviderPreset) {
+        llmProviderPreset = preset
+        if preset != .custom {
+            localLLMEndpoint = preset.defaultEndpoint
+            localLLMModel = preset.defaultModel
+        }
+    }
+
     public var cleanupConfig: CleanupConfig {
         CleanupConfig(
             backend: cleanupBackend,
@@ -368,14 +453,19 @@ public final class SettingsStore: ObservableObject {
             resolveSelfCorrections: resolveSelfCorrections,
             formatLists: formatLists,
             localEndpoint: localLLMEndpoint,
-            localModel: localLLMModel
+            localModel: localLLMModel,
+            apiKey: localLLMAPIKey
         )
     }
 
     @Published public var launchAtLogin: Bool
 
-    public init(defaults: UserDefaults = .standard) {
+    public init(
+        defaults: UserDefaults = .standard,
+        secretsFileURL: URL = SecretStore.defaultFileURL
+    ) {
         self.defaults = defaults
+        self.secretsFileURL = secretsFileURL
 
         if defaults.object(forKey: Keys.holdKey) != nil,
            let saved = HoldKeyOption(rawValue: defaults.integer(forKey: Keys.holdKey)) {
@@ -448,19 +538,31 @@ public final class SettingsStore: ObservableObject {
             self.cleanupBackend = TextCleanupEngine.isAppleIntelligenceAvailable ? .appleIntelligence : .rulesOnly
         }
 
+        if let rawPreset = defaults.string(forKey: Keys.llmProviderPreset),
+           let preset = LLMProviderPreset(rawValue: rawPreset) {
+            self.llmProviderPreset = preset
+        } else {
+            self.llmProviderPreset = .ollama
+        }
+
         self.removeFillers = defaults.object(forKey: Keys.removeFillers) as? Bool ?? true
         self.resolveSelfCorrections = defaults.object(forKey: Keys.resolveSelfCorrections) as? Bool ?? true
         self.formatLists = defaults.object(forKey: Keys.formatLists) as? Bool ?? true
-        self.localLLMEndpoint = defaults.string(forKey: Keys.localLLMEndpoint) ?? "http://127.0.0.1:11434/v1/chat/completions"
-        self.localLLMModel = defaults.string(forKey: Keys.localLLMModel) ?? "qwen2.5:3b"
+        self.localLLMEndpoint = defaults.string(forKey: Keys.localLLMEndpoint) ?? LLMProviderPreset.ollama.defaultEndpoint
+        self.localLLMModel = defaults.string(forKey: Keys.localLLMModel) ?? LLMProviderPreset.ollama.defaultModel
+        self.localLLMAPIKey = SecretStore.read(key: Self.apiKeySecretKey, fileURL: secretsFileURL)
         self.enableSmartSpacing = defaults.object(forKey: Keys.enableSmartSpacing) as? Bool ?? true
         self.enablePerAppStyle = defaults.object(forKey: Keys.enablePerAppStyle) as? Bool ?? true
         self.enableContextPrompt = defaults.object(forKey: Keys.enableContextPrompt) as? Bool ?? true
+        self.enableDevContext = defaults.object(forKey: Keys.enableDevContext) as? Bool ?? true
+        self.enablePhoneticMatching = defaults.object(forKey: Keys.enablePhoneticMatching) as? Bool ?? true
+        self.enableVoiceCommands = defaults.object(forKey: Keys.enableVoiceCommands) as? Bool ?? true
         self.enableSelectionRewrite = defaults.object(forKey: Keys.enableSelectionRewrite) as? Bool ?? true
         self.enableVADTrimming = defaults.object(forKey: Keys.enableVADTrimming) as? Bool ?? true
         self.autoPauseMedia = defaults.object(forKey: Keys.autoPauseMedia) as? Bool ?? false
         self.enableSoundEffects = defaults.object(forKey: Keys.enableSoundEffects) as? Bool ?? true
         self.enableLiveStreaming = defaults.object(forKey: Keys.enableLiveStreaming) as? Bool ?? true
+        self.hasCompletedOnboarding = defaults.object(forKey: Keys.hasCompletedOnboarding) as? Bool ?? false
 
         self.launchAtLogin = SMAppService.mainApp.status == .enabled
     }

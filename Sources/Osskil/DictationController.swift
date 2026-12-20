@@ -75,6 +75,10 @@ public final class DictationController: ObservableObject {
     private var targetAppPID: pid_t?
     private var isRewriteSession = false
     private var lastStreamedText = ""
+    private var lastInsertedText = ""
+    private var lastInsertedAppPID: pid_t?
+    private var lastInsertedAt: Date?
+    private var lastInsertedViaPaste = false
     private var cancellables: Set<AnyCancellable> = []
 
     public init(
@@ -406,7 +410,7 @@ public final class DictationController: ObservableObject {
             return
         }
 
-        activeContext = ContextInspector.capture()
+        activeContext = ContextInspector.capture(enableDevContext: settings.enableDevContext)
         targetAppPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
         lastStreamedText = ""
         isRewriteSession = settings.enableSelectionRewrite
@@ -450,6 +454,32 @@ public final class DictationController: ObservableObject {
         }
     }
 
+    private func recentInsertedText(for pid: pid_t?) -> String? {
+        guard !lastInsertedText.isEmpty,
+              let insertedAt = lastInsertedAt,
+              Date().timeIntervalSince(insertedAt) <= 90 else {
+            return nil
+        }
+        if let pid, let lastPID = lastInsertedAppPID, pid != lastPID {
+            return nil
+        }
+        return lastInsertedText
+    }
+
+    private func recordInserted(text: String, appPID: pid_t?, viaPaste: Bool) {
+        lastInsertedText = text
+        lastInsertedAppPID = appPID
+        lastInsertedAt = Date()
+        lastInsertedViaPaste = viaPaste
+    }
+
+    private func clearRecentInserted() {
+        lastInsertedText = ""
+        lastInsertedAppPID = nil
+        lastInsertedAt = nil
+        lastInsertedViaPaste = false
+    }
+
     private func startLiveStreamingLoop() {
         liveStreamTask?.cancel()
         let context = activeContext
@@ -460,13 +490,20 @@ public final class DictationController: ObservableObject {
         let perAppStyle = settings.enablePerAppStyle
         let removeFillers = settings.removeFillers
         let resolveSelfCorrections = settings.resolveSelfCorrections
+        let phoneticEnabled = settings.enablePhoneticMatching
+        let voiceCommandsEnabled = settings.enableVoiceCommands
+        let hasRecent = recentInsertedText(for: expectedPID) != nil
 
         let vocabPrompt = vocabulary.buildWhisperPrompt(basePrompt: settings.prompt)
         let contextHints = (settings.enableContextPrompt && context.bundleID != Bundle.main.bundleIdentifier)
             ? context.promptHints
             : []
         let fullPrompt = ([vocabPrompt] + contextHints).filter { !$0.isEmpty }.joined(separator: ", ")
-        let protectedWords = Set((vocabulary.entries.map(\.replacement) + contextHints).map { $0.lowercased() })
+        let vocabTerms = vocabulary.entries.map(\.replacement)
+        let codeIdents = (settings.enableDevContext && context.bundleID != Bundle.main.bundleIdentifier)
+            ? context.codeIdentifiers
+            : []
+        let protectedWords = Set((vocabTerms + contextHints + codeIdents).map { $0.lowercased() })
 
         // Parakeet runs ~50ms per tick; Whisper needs slightly more breathing room.
         let pollIntervalMs = (speechEngine.activeKind == .parakeet) ? 340 : 750
@@ -505,14 +542,21 @@ public final class DictationController: ObservableObject {
                         continue
                     }
 
-                    // Don't stream partial "scratch that" commands into the text box.
-                    if BuiltInVoiceCommand.detect(in: raw) != nil {
+                    // Don't stream partial voice commands into the text box.
+                    if voiceCommandsEnabled && VoiceCommandEngine.looksLikeCommandPrefix(raw, hasRecentDictation: hasRecent) {
                         continue
                     }
 
-                    let dictApplied = self.vocabulary.applyReplacements(to: raw)
+                    var processed = self.vocabulary.applyReplacements(to: raw)
+                    if phoneticEnabled {
+                        processed = PhoneticVocabularyMatcher.apply(
+                            to: processed,
+                            vocabularyTerms: vocabTerms,
+                            contextIdentifiers: codeIdents
+                        )
+                    }
                     let ruleCleaned = RuleBasedCleanup.clean(
-                        dictApplied,
+                        processed,
                         removeFillers: removeFillers,
                         resolveSelfCorrections: resolveSelfCorrections
                     )
@@ -575,6 +619,10 @@ public final class DictationController: ObservableObject {
         let cleanupConfig = settings.cleanupConfig
         let smartSpacing = settings.enableSmartSpacing
         let perAppStyle = settings.enablePerAppStyle
+        let phoneticEnabled = settings.enablePhoneticMatching
+        let voiceCommandsEnabled = settings.enableVoiceCommands
+        let recentDictation = recentInsertedText(for: expectedPID)
+        let recentWasPaste = lastInsertedViaPaste
 
         var promptParts: [String] = []
         let vocabPrompt = vocabulary.buildWhisperPrompt(basePrompt: settings.prompt)
@@ -592,7 +640,10 @@ public final class DictationController: ObservableObject {
         // Only pass user-configured vocabulary (never window titles) to LLM cleanup,
         // and only when a similar word actually appears in the transcript.
         let vocabTerms = vocabulary.entries.map(\.replacement) + extraPromptTerms
-        let protectedWords = Set((vocabTerms + contextHints).map { $0.lowercased() })
+        let codeIdents = (settings.enableDevContext && context.bundleID != Bundle.main.bundleIdentifier)
+            ? context.codeIdentifiers
+            : []
+        let protectedWords = Set((vocabTerms + contextHints + codeIdents).map { $0.lowercased() })
 
         transcriptionTask?.cancel()
         transcriptionTask = Task { [weak self] in
@@ -644,19 +695,13 @@ public final class DictationController: ObservableObject {
                     return
                 }
 
-                // Built-in "scratch that" undo command.
-                if BuiltInVoiceCommand.detect(in: rawText) == .scratchThat {
-                    if !alreadyStreamed.isEmpty && stillSameApp {
-                        await self.injector.applyLiveDiff(from: alreadyStreamed, to: "")
-                    }
-                    self.finishIdle()
-                    self.injector.sendUndo()
-                    self.showNotice("Undid last dictation")
-                    return
-                }
-
                 // Select + Speak Rewrite Mode.
                 if rewriteMode, let selected = context.selectedText, !selected.isEmpty {
+                    guard TextCleanupEngine.hasUsableLLM(config: cleanupConfig) else {
+                        self.finishIdle()
+                        self.showNotice("Set up AI Cleanup in Settings to use Rewrite")
+                        return
+                    }
                     let instruction = self.vocabulary.applyReplacements(to: rawText)
                     if let rewritten = await TextCleanupEngine.rewrite(
                         selectedText: selected,
@@ -667,6 +712,12 @@ public final class DictationController: ObservableObject {
                         guard !Task.isCancelled, self.phase == .transcribing else { return }
                         self.finishIdle()
                         self.injector.insert(rewritten, mode: insertionMode, keepClipboard: keepClipboard)
+                        self.recordInserted(
+                            text: rewritten,
+                            appPID: expectedPID,
+                            viaPaste: insertionMode != .unicodeTyping
+                        )
+                        self.showNotice("Rewritten · say \"undo that\" to revert")
                         self.history.append(
                             TranscriptRecord(
                                 text: rewritten,
@@ -676,7 +727,43 @@ public final class DictationController: ObservableObject {
                             )
                         )
                         return
+                    } else {
+                        guard !Task.isCancelled, self.phase == .transcribing else { return }
+                        self.finishIdle()
+                        self.showNotice("Rewrite failed · check AI Cleanup settings")
+                        return
                     }
+                }
+
+                // Intent-based Voice Commands (natural phrasing, offline + optional LLM routing).
+                if voiceCommandsEnabled,
+                   let commandIntent = await VoiceCommandEngine.resolve(
+                       transcript: rawText,
+                       lastDictation: recentDictation,
+                       cleanupConfig: cleanupConfig
+                   ) {
+                    guard !Task.isCancelled, self.phase == .transcribing else { return }
+                    if !alreadyStreamed.isEmpty && stillSameApp {
+                        await self.injector.applyLiveDiff(from: alreadyStreamed, to: "")
+                    }
+                    await self.executeVoiceCommand(
+                        commandIntent,
+                        recentDictation: recentDictation,
+                        recentWasPaste: recentWasPaste,
+                        context: context,
+                        expectedPID: expectedPID,
+                        elapsed: elapsed,
+                        vocabTerms: vocabTerms,
+                        codeIdents: codeIdents,
+                        protectedWords: protectedWords,
+                        phoneticEnabled: phoneticEnabled,
+                        smartSpacing: smartSpacing,
+                        perAppStyle: perAppStyle,
+                        insertionMode: insertionMode,
+                        keepClipboard: keepClipboard,
+                        cleanupConfig: cleanupConfig
+                    )
+                    return
                 }
 
                 // Voice snippet exact match.
@@ -684,8 +771,14 @@ public final class DictationController: ObservableObject {
                     self.finishIdle()
                     if !alreadyStreamed.isEmpty && stillSameApp {
                         await self.injector.applyLiveDiff(from: alreadyStreamed, to: snippetExpansion)
+                        self.recordInserted(text: snippetExpansion, appPID: expectedPID, viaPaste: false)
                     } else {
                         self.injector.insert(snippetExpansion, mode: insertionMode, keepClipboard: keepClipboard)
+                        self.recordInserted(
+                            text: snippetExpansion,
+                            appPID: expectedPID,
+                            viaPaste: insertionMode != .unicodeTyping
+                        )
                     }
                     self.history.append(
                         TranscriptRecord(
@@ -697,8 +790,15 @@ public final class DictationController: ObservableObject {
                     return
                 }
 
-                // Standard dictation pipeline: dictionary -> cleanup -> dictionary -> context spacing/style.
-                let dictApplied = self.vocabulary.applyReplacements(to: rawText)
+                // Standard dictation pipeline: dictionary -> phonetic/dev match -> cleanup -> dictionary -> phonetic/dev match -> context spacing/style.
+                var dictApplied = self.vocabulary.applyReplacements(to: rawText)
+                if phoneticEnabled {
+                    dictApplied = PhoneticVocabularyMatcher.apply(
+                        to: dictApplied,
+                        vocabularyTerms: vocabTerms,
+                        contextIdentifiers: codeIdents
+                    )
+                }
                 let cleaned = await TextCleanupEngine.cleanup(
                     dictApplied,
                     style: context.styleProfile,
@@ -707,7 +807,14 @@ public final class DictationController: ObservableObject {
                 )
                 guard !Task.isCancelled, self.phase == .transcribing else { return }
 
-                let postDict = self.vocabulary.applyReplacements(to: cleaned)
+                var postDict = self.vocabulary.applyReplacements(to: cleaned)
+                if phoneticEnabled {
+                    postDict = PhoneticVocabularyMatcher.apply(
+                        to: postDict,
+                        vocabularyTerms: vocabTerms,
+                        contextIdentifiers: codeIdents
+                    )
+                }
                 let finalText = ContextFormatter.format(
                     postDict,
                     context: context,
@@ -732,8 +839,14 @@ public final class DictationController: ObservableObject {
                         pb.clearContents()
                         pb.setString(finalText, forType: .string)
                     }
+                    self.recordInserted(text: finalText, appPID: expectedPID, viaPaste: false)
                 } else {
                     self.injector.insert(finalText, mode: insertionMode, keepClipboard: keepClipboard)
+                    self.recordInserted(
+                        text: finalText,
+                        appPID: expectedPID,
+                        viaPaste: insertionMode != .unicodeTyping
+                    )
                 }
 
                 self.history.append(
@@ -775,6 +888,256 @@ public final class DictationController: ObservableObject {
                 self.finishIdle()
                 self.showNotice("Transcription failed")
             }
+        }
+    }
+
+    private func executeVoiceCommand(
+        _ intent: VoiceCommandIntent,
+        recentDictation: String?,
+        recentWasPaste: Bool,
+        context: AppContextSnapshot,
+        expectedPID: pid_t?,
+        elapsed: TimeInterval,
+        vocabTerms: [String],
+        codeIdents: [String],
+        protectedWords: Set<String>,
+        phoneticEnabled: Bool,
+        smartSpacing: Bool,
+        perAppStyle: Bool,
+        insertionMode: TextInsertionMode,
+        keepClipboard: Bool,
+        cleanupConfig: CleanupConfig
+    ) async {
+        switch intent {
+        case .undoLast:
+            finishIdle()
+            if let recent = recentDictation, !recentWasPaste, recent.count <= 600 {
+                await injector.deleteBackward(count: recent.count)
+            } else {
+                injector.sendUndo()
+            }
+            clearRecentInserted()
+            showNotice("Undid last dictation")
+
+        case .replaceLast(let newText):
+            var dictApplied = vocabulary.applyReplacements(to: newText)
+            if phoneticEnabled {
+                dictApplied = PhoneticVocabularyMatcher.apply(
+                    to: dictApplied,
+                    vocabularyTerms: vocabTerms,
+                    contextIdentifiers: codeIdents
+                )
+            }
+            let cleaned = await TextCleanupEngine.cleanup(
+                dictApplied,
+                style: context.styleProfile,
+                vocabularyTerms: vocabTerms,
+                config: cleanupConfig
+            )
+            guard !Task.isCancelled, phase == .transcribing else { return }
+            var postDict = vocabulary.applyReplacements(to: cleaned)
+            if phoneticEnabled {
+                postDict = PhoneticVocabularyMatcher.apply(
+                    to: postDict,
+                    vocabularyTerms: vocabTerms,
+                    contextIdentifiers: codeIdents
+                )
+            }
+            let formatted = ContextFormatter.format(
+                postDict,
+                context: context,
+                enableSmartSpacing: false,
+                enablePerAppStyle: perAppStyle,
+                protectedWords: protectedWords
+            )
+            finishIdle()
+            guard !formatted.isEmpty else { return }
+
+            let leadingSpace = (recentDictation?.hasPrefix(" ") == true) && !formatted.hasPrefix(" ") ? " " : ""
+            let finalReplacement = leadingSpace + formatted
+
+            if let recent = recentDictation, !recentWasPaste, recent.count <= 600 {
+                await injector.applyLiveDiff(from: recent, to: finalReplacement)
+                recordInserted(text: finalReplacement, appPID: expectedPID, viaPaste: false)
+            } else {
+                injector.sendUndo()
+                try? await Task.sleep(for: .milliseconds(40))
+                injector.insert(finalReplacement, mode: insertionMode, keepClipboard: keepClipboard)
+                recordInserted(
+                    text: finalReplacement,
+                    appPID: expectedPID,
+                    viaPaste: insertionMode != .unicodeTyping
+                )
+            }
+            history.append(
+                TranscriptRecord(
+                    text: finalReplacement.trimmingCharacters(in: .whitespacesAndNewlines),
+                    durationSeconds: elapsed,
+                    appName: context.appName,
+                    wasRewrite: true
+                )
+            )
+            showNotice("Replaced last dictation")
+
+        case .rewriteLast(let instruction):
+            guard let recent = recentDictation, !recent.isEmpty else {
+                finishIdle()
+                showNotice("Nothing recent to rewrite")
+                return
+            }
+            guard TextCleanupEngine.hasUsableLLM(config: cleanupConfig) else {
+                finishIdle()
+                showNotice("Set up AI Cleanup in Settings to rewrite")
+                return
+            }
+            let leadingSpace = recent.hasPrefix(" ") ? " " : ""
+            let sourceText = recent.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let rewritten = await TextCleanupEngine.rewrite(
+                selectedText: sourceText,
+                instruction: instruction,
+                style: context.styleProfile,
+                config: cleanupConfig
+            ), !rewritten.isEmpty else {
+                guard !Task.isCancelled, phase == .transcribing else { return }
+                finishIdle()
+                showNotice("Rewrite failed · check AI Cleanup settings")
+                return
+            }
+            guard !Task.isCancelled, phase == .transcribing else { return }
+            finishIdle()
+
+            let finalReplacement = leadingSpace + rewritten
+            if !recentWasPaste, recent.count <= 600 {
+                await injector.applyLiveDiff(from: recent, to: finalReplacement)
+                recordInserted(text: finalReplacement, appPID: expectedPID, viaPaste: false)
+            } else {
+                injector.sendUndo()
+                try? await Task.sleep(for: .milliseconds(40))
+                injector.insert(finalReplacement, mode: insertionMode, keepClipboard: keepClipboard)
+                recordInserted(
+                    text: finalReplacement,
+                    appPID: expectedPID,
+                    viaPaste: insertionMode != .unicodeTyping
+                )
+            }
+            history.append(
+                TranscriptRecord(
+                    text: rewritten,
+                    durationSeconds: elapsed,
+                    appName: context.appName,
+                    wasRewrite: true
+                )
+            )
+            showNotice("Rewritten · say \"undo that\" to revert")
+
+        case .deleteLastWord:
+            finishIdle()
+            injector.deleteLastWord()
+            clearRecentInserted()
+            showNotice("Deleted last word")
+
+        case .deleteLastSentence:
+            finishIdle()
+            let count: Int
+            if let before = context.textBeforeCursor, !before.isEmpty {
+                count = TextInjector.lastSentenceLength(in: before)
+            } else if let recent = recentDictation {
+                count = recent.count
+            } else {
+                count = 0
+            }
+            if count > 0 && count <= 600 {
+                await injector.deleteBackward(count: count)
+            } else {
+                injector.sendUndo()
+            }
+            clearRecentInserted()
+            showNotice("Deleted last sentence")
+
+        case .selectLast:
+            finishIdle()
+            if let recent = recentDictation, !recent.isEmpty, recent.count <= 600 {
+                await injector.selectBackward(count: recent.count)
+                showNotice("Selected last dictation")
+            } else {
+                showNotice("Nothing recent to select")
+            }
+
+        case .selectLastSentence:
+            finishIdle()
+            let count: Int
+            if let before = context.textBeforeCursor, !before.isEmpty {
+                count = TextInjector.lastSentenceLength(in: before)
+            } else if let recent = recentDictation {
+                count = recent.count
+            } else {
+                count = 0
+            }
+            if count > 0 && count <= 600 {
+                await injector.selectBackward(count: count)
+                showNotice("Selected last sentence")
+            } else {
+                showNotice("No sentence found to select")
+            }
+
+        case .insertBullet(let payload):
+            let prefix: String
+            if let before = context.textBeforeCursor,
+               !before.isEmpty,
+               !before.hasSuffix("\n") {
+                prefix = "\n- "
+            } else {
+                prefix = "- "
+            }
+            var body = ""
+            if let payload, !payload.isEmpty {
+                var processed = vocabulary.applyReplacements(to: payload)
+                if phoneticEnabled {
+                    processed = PhoneticVocabularyMatcher.apply(
+                        to: processed,
+                        vocabularyTerms: vocabTerms,
+                        contextIdentifiers: codeIdents
+                    )
+                }
+                let cleaned = await TextCleanupEngine.cleanup(
+                    processed,
+                    style: context.styleProfile,
+                    vocabularyTerms: vocabTerms,
+                    config: cleanupConfig
+                )
+                guard !Task.isCancelled, phase == .transcribing else { return }
+                body = vocabulary.applyReplacements(to: cleaned)
+                if phoneticEnabled {
+                    body = PhoneticVocabularyMatcher.apply(
+                        to: body,
+                        vocabularyTerms: vocabTerms,
+                        contextIdentifiers: codeIdents
+                    )
+                }
+            }
+            let finalText = prefix + body
+            finishIdle()
+            injector.insert(finalText, mode: insertionMode, keepClipboard: keepClipboard)
+            recordInserted(
+                text: finalText,
+                appPID: expectedPID,
+                viaPaste: insertionMode != .unicodeTyping
+            )
+            if !body.isEmpty {
+                history.append(
+                    TranscriptRecord(
+                        text: finalText.trimmingCharacters(in: .whitespacesAndNewlines),
+                        durationSeconds: elapsed,
+                        appName: context.appName
+                    )
+                )
+            }
+
+        case .insertNewParagraph:
+            finishIdle()
+            let text = "\n\n"
+            injector.insert(text, mode: insertionMode, keepClipboard: keepClipboard)
+            recordInserted(text: text, appPID: expectedPID, viaPaste: insertionMode != .unicodeTyping)
         }
     }
 

@@ -174,7 +174,9 @@ private struct PillOverlayView: View {
 
     private func noticeIcon(for message: String) -> String {
         let lower = message.lowercased()
-        if lower.hasPrefix("learned") || lower.hasPrefix("osskil ready") || lower.hasPrefix("undid") {
+        if lower.hasPrefix("learned") || lower.hasPrefix("osskil ready") || lower.hasPrefix("undid")
+            || lower.hasPrefix("rewritten") || lower.hasPrefix("replaced") || lower.hasPrefix("deleted")
+            || lower.hasPrefix("selected") {
             return "checkmark.circle.fill"
         }
         return "exclamationmark.circle.fill"
@@ -182,8 +184,11 @@ private struct PillOverlayView: View {
 
     private func noticeColor(for message: String) -> Color {
         let lower = message.lowercased()
-        if lower.hasPrefix("learned") { return OsskilTheme.violet }
-        if lower.hasPrefix("osskil ready") || lower.hasPrefix("undid") { return OsskilTheme.mint }
+        if lower.hasPrefix("learned") || lower.hasPrefix("rewritten") { return OsskilTheme.violet }
+        if lower.hasPrefix("osskil ready") || lower.hasPrefix("undid")
+            || lower.hasPrefix("replaced") || lower.hasPrefix("deleted") || lower.hasPrefix("selected") {
+            return OsskilTheme.mint
+        }
         return OsskilTheme.amber
     }
 }

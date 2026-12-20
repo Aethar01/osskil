@@ -48,6 +48,7 @@ final class SettingsNavigationState: ObservableObject {
 final class SettingsWindowController {
     private var window: NSWindow?
     private let nav = SettingsNavigationState()
+    var onShowOnboarding: (() -> Void)?
 
     func show(controller: DictationController, tab: SettingsTab? = nil) {
         if let tab {
@@ -67,7 +68,8 @@ final class SettingsWindowController {
             snippets: controller.snippets,
             history: controller.history,
             updater: controller.updater,
-            nav: nav
+            nav: nav,
+            onShowOnboarding: onShowOnboarding
         )
         let hosting = NSHostingController(rootView: rootView)
 
@@ -96,6 +98,7 @@ struct SettingsView: View {
     @ObservedObject var history: HistoryStore
     @ObservedObject var updater: UpdateManager
     @ObservedObject var nav: SettingsNavigationState
+    var onShowOnboarding: (() -> Void)?
 
     var body: some View {
         HStack(spacing: 0) {
@@ -203,7 +206,13 @@ struct SettingsView: View {
     private var detailPane: some View {
         switch nav.selectedTab {
         case .general:
-            GeneralPage(controller: controller, settings: settings, updater: updater, nav: nav)
+            GeneralPage(
+                controller: controller,
+                settings: settings,
+                updater: updater,
+                nav: nav,
+                onShowOnboarding: onShowOnboarding
+            )
         case .dictionary:
             DictionaryPage(settings: settings, vocabulary: vocabulary, snippets: snippets)
         case .models:
@@ -272,6 +281,11 @@ private struct GeneralPage: View {
     @ObservedObject var settings: SettingsStore
     @ObservedObject var updater: UpdateManager
     @ObservedObject var nav: SettingsNavigationState
+    var onShowOnboarding: (() -> Void)?
+
+    @State private var isTestingLLM = false
+    @State private var llmTestStatus: String?
+    @State private var llmTestSucceeded = false
 
     private var isModelMissing: Bool {
         if case .missing = controller.modelState { return true }
@@ -398,20 +412,69 @@ private struct GeneralPage: View {
                     }
 
                     if settings.cleanupBackend == .localLLM {
-                        VStack(spacing: 6) {
+                        VStack(alignment: .leading, spacing: 8) {
+                            ControlRow("Provider") {
+                                Picker("", selection: Binding(
+                                    get: { settings.llmProviderPreset },
+                                    set: { preset in
+                                        settings.applyProviderPreset(preset)
+                                        llmTestStatus = nil
+                                    }
+                                )) {
+                                    ForEach(LLMProviderPreset.allCases) { preset in
+                                        Text(preset.displayName).tag(preset)
+                                    }
+                                }
+                                .labelsHidden()
+                                .frame(width: 170)
+                            }
+
                             TextField("Endpoint URL", text: $settings.localLLMEndpoint)
                                 .textFieldStyle(.roundedBorder)
                                 .controlSize(.small)
-                            TextField("Model", text: $settings.localLLMModel)
+
+                            HStack(spacing: 6) {
+                                TextField("Model", text: $settings.localLLMModel)
+                                    .textFieldStyle(.roundedBorder)
+                                    .controlSize(.small)
+
+                                Button(isTestingLLM ? "Testing…" : "Test") {
+                                    testLLMConnection()
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .disabled(isTestingLLM)
+                            }
+
+                            SecureField(settings.llmProviderPreset.apiKeyPlaceholder, text: $settings.localLLMAPIKey)
                                 .textFieldStyle(.roundedBorder)
                                 .controlSize(.small)
+
+                            if let status = llmTestStatus {
+                                Text(status)
+                                    .font(.caption2)
+                                    .foregroundStyle(llmTestSucceeded ? OsskilTheme.mint : .red)
+                                    .lineLimit(2)
+                            }
                         }
                         .padding(.top, 10)
                     }
 
                     CardDivider()
 
+                    ToggleRow("Voice commands (intent-aware)", isOn: $settings.enableVoiceCommands)
+
+                    CardDivider()
+
                     ToggleRow("Selection rewrite", isOn: $settings.enableSelectionRewrite)
+
+                    CardDivider()
+
+                    ToggleRow("Developer code context", isOn: $settings.enableDevContext)
+
+                    CardDivider()
+
+                    ToggleRow("Phonetic word matching", isOn: $settings.enablePhoneticMatching)
 
                     CardDivider()
 
@@ -437,6 +500,14 @@ private struct GeneralPage: View {
                     ))
                     CardDivider()
                     updateRow
+                    if let onShowOnboarding {
+                        CardDivider()
+                        ControlRow("Setup guide") {
+                            Button("Open Guide…") { onShowOnboarding() }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                        }
+                    }
                 }
             }
             .padding(22)
@@ -498,6 +569,27 @@ private struct GeneralPage: View {
             return "Installing update…"
         case .failed(let message):
             return message
+        }
+    }
+
+    private func testLLMConnection() {
+        isTestingLLM = true
+        llmTestStatus = nil
+        let config = settings.cleanupConfig
+        Task {
+            let result = await TextCleanupEngine.testConnection(config: config)
+            await MainActor.run {
+                isTestingLLM = false
+                switch result {
+                case .success(let latency):
+                    let ms = Int((latency * 1000).rounded())
+                    llmTestSucceeded = true
+                    llmTestStatus = "Connected (\(ms) ms)"
+                case .failure(let error):
+                    llmTestSucceeded = false
+                    llmTestStatus = error.localizedDescription
+                }
+            }
         }
     }
 
@@ -1058,7 +1150,7 @@ private extension CleanupBackend {
     var compactName: String {
         switch self {
         case .appleIntelligence: "Apple On-Device"
-        case .localLLM: "Local LLM"
+        case .localLLM: "Local / Cloud API"
         case .rulesOnly: "Rules Only"
         case .off: "Off"
         }

@@ -357,6 +357,113 @@ public final class TextInjector {
         }
     }
 
+    /// Sends `⌥⌫` to delete the last word before the cursor.
+    public func deleteLastWord() {
+        guard let source = CGEventSource(stateID: .privateState) else { return }
+        source.userData = Self.syntheticEventTag
+
+        let deleteKey = CGKeyCode(kVK_Delete)
+        if let keyDown = CGEvent(keyboardEventSource: source, virtualKey: deleteKey, keyDown: true),
+           let keyUp = CGEvent(keyboardEventSource: source, virtualKey: deleteKey, keyDown: false) {
+            keyDown.flags = .maskAlternate
+            keyUp.flags = .maskAlternate
+            keyDown.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventTag)
+            keyUp.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventTag)
+            keyDown.post(tap: .cghidEventTap)
+            keyUp.post(tap: .cghidEventTap)
+        }
+    }
+
+    /// Deletes `count` characters backward using paced synthetic Backspace events.
+    public func deleteBackward(count: Int) async {
+        guard count > 0, let source = CGEventSource(stateID: .privateState) else { return }
+        source.userData = Self.syntheticEventTag
+
+        let deleteKey = CGKeyCode(kVK_Delete)
+        for i in 0..<count {
+            if let keyDown = CGEvent(keyboardEventSource: source, virtualKey: deleteKey, keyDown: true),
+               let keyUp = CGEvent(keyboardEventSource: source, virtualKey: deleteKey, keyDown: false) {
+                keyDown.flags = []
+                keyUp.flags = []
+                keyDown.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventTag)
+                keyUp.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventTag)
+                keyDown.post(tap: .cghidEventTap)
+                keyUp.post(tap: .cghidEventTap)
+            }
+            if (i + 1) % 8 == 0 {
+                try? await Task.sleep(for: .milliseconds(2))
+            }
+        }
+    }
+
+    /// Selects `count` characters backward from the current caret position.
+    /// Prefers direct Accessibility `kAXSelectedTextRangeAttribute` when available,
+    /// falling back to synthetic `⇧←` events for terminals/Electron/browsers.
+    public func selectBackward(count: Int) async {
+        guard count > 0 else { return }
+
+        if let element = FocusedTextField.focusedElement(),
+           let currentRange = FocusedTextField.selectedRange(of: element),
+           currentRange.location >= count {
+            var newRange = CFRange(location: currentRange.location - count, length: count)
+            if let axVal = AXValueCreate(.cfRange, &newRange),
+               AXUIElementSetAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, axVal) == .success {
+                return
+            }
+        }
+
+        guard let source = CGEventSource(stateID: .privateState) else { return }
+        source.userData = Self.syntheticEventTag
+        let leftKey = CGKeyCode(kVK_LeftArrow)
+        for i in 0..<count {
+            if let keyDown = CGEvent(keyboardEventSource: source, virtualKey: leftKey, keyDown: true),
+               let keyUp = CGEvent(keyboardEventSource: source, virtualKey: leftKey, keyDown: false) {
+                keyDown.flags = .maskShift
+                keyUp.flags = .maskShift
+                keyDown.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventTag)
+                keyUp.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventTag)
+                keyDown.post(tap: .cghidEventTap)
+                keyUp.post(tap: .cghidEventTap)
+            }
+            if (i + 1) % 10 == 0 {
+                try? await Task.sleep(for: .milliseconds(2))
+            }
+        }
+    }
+
+    /// Computes how many characters back the last sentence extends inside `textBeforeCursor`.
+    nonisolated public static func lastSentenceLength(in textBeforeCursor: String) -> Int {
+        guard !textBeforeCursor.isEmpty else { return 0 }
+        let chars = Array(textBeforeCursor)
+        var end = chars.count
+        // Skip trailing spaces after the last sentence.
+        while end > 0 && chars[end - 1].isWhitespace {
+            end -= 1
+        }
+        guard end > 0 else { return chars.count }
+
+        // If the last non-space char is sentence punctuation, step before it so we find the PREVIOUS boundary.
+        var scan = end - 1
+        if ".!?".contains(chars[scan]) {
+            scan -= 1
+        }
+        while scan >= 0 {
+            let ch = chars[scan]
+            if ch == "\n" {
+                return chars.count - (scan + 1)
+            }
+            if ".!?".contains(ch), scan + 1 < chars.count, chars[scan + 1].isWhitespace {
+                var start = scan + 1
+                while start < chars.count && chars[start] == " " {
+                    start += 1
+                }
+                return chars.count - start
+            }
+            scan -= 1
+        }
+        return chars.count
+    }
+
     private func postCommandV() {
         guard let source = CGEventSource(stateID: .privateState) else { return }
         source.userData = Self.syntheticEventTag

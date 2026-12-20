@@ -14,9 +14,75 @@ public enum CleanupBackend: String, CaseIterable, Identifiable, Codable, Sendabl
     public var displayName: String {
         switch self {
         case .appleIntelligence: "Apple On-Device LLM"
-        case .localLLM: "Local LLM (Ollama / OpenAI API)"
+        case .localLLM: "LLM Endpoint (Local / Cloud API)"
         case .rulesOnly: "Fast Rules Only (Zero Latency)"
         case .off: "Off (Raw Transcript)"
+        }
+    }
+}
+
+public enum LLMProviderPreset: String, CaseIterable, Identifiable, Codable, Sendable {
+    case ollama
+    case lmStudio
+    case groq
+    case openAI
+    case anthropic
+    case openRouter
+    case custom
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .ollama: "Ollama (Local)"
+        case .lmStudio: "LM Studio (Local)"
+        case .groq: "Groq"
+        case .openAI: "OpenAI"
+        case .anthropic: "Anthropic"
+        case .openRouter: "OpenRouter"
+        case .custom: "Custom Endpoint"
+        }
+    }
+
+    public var defaultEndpoint: String {
+        switch self {
+        case .ollama: "http://127.0.0.1:11434/v1/chat/completions"
+        case .lmStudio: "http://127.0.0.1:1234/v1/chat/completions"
+        case .groq: "https://api.groq.com/openai/v1/chat/completions"
+        case .openAI: "https://api.openai.com/v1/chat/completions"
+        case .anthropic: "https://api.anthropic.com/v1/messages"
+        case .openRouter: "https://openrouter.ai/api/v1/chat/completions"
+        case .custom: "http://127.0.0.1:11434/v1/chat/completions"
+        }
+    }
+
+    public var defaultModel: String {
+        switch self {
+        case .ollama: "qwen2.5:3b"
+        case .lmStudio: "local-model"
+        case .groq: "llama-3.3-70b-versatile"
+        case .openAI: "gpt-4o-mini"
+        case .anthropic: "claude-3-5-haiku-latest"
+        case .openRouter: "google/gemini-2.5-flash"
+        case .custom: "qwen2.5:3b"
+        }
+    }
+
+    public var requiresAPIKey: Bool {
+        switch self {
+        case .ollama, .lmStudio: false
+        case .groq, .openAI, .anthropic, .openRouter, .custom: true
+        }
+    }
+
+    public var apiKeyPlaceholder: String {
+        switch self {
+        case .ollama, .lmStudio: "API Key (optional)"
+        case .groq: "gsk_..."
+        case .openAI: "sk-..."
+        case .anthropic: "sk-ant-..."
+        case .openRouter: "sk-or-..."
+        case .custom: "Bearer token (optional)"
         }
     }
 }
@@ -28,6 +94,7 @@ public struct CleanupConfig: Sendable {
     public var formatLists: Bool
     public var localEndpoint: String
     public var localModel: String
+    public var apiKey: String
 
     public init(
         backend: CleanupBackend = .appleIntelligence,
@@ -35,7 +102,8 @@ public struct CleanupConfig: Sendable {
         resolveSelfCorrections: Bool = true,
         formatLists: Bool = true,
         localEndpoint: String = "http://127.0.0.1:11434/v1/chat/completions",
-        localModel: String = "qwen2.5:3b"
+        localModel: String = "qwen2.5:3b",
+        apiKey: String = ""
     ) {
         self.backend = backend
         self.removeFillers = removeFillers
@@ -43,6 +111,7 @@ public struct CleanupConfig: Sendable {
         self.formatLists = formatLists
         self.localEndpoint = localEndpoint
         self.localModel = localModel
+        self.apiKey = apiKey
     }
 }
 
@@ -58,6 +127,7 @@ public enum RuleBasedCleanup {
 
         // Spoken formatting commands.
         text = replaceRegex(text, pattern: #"(?i)\s*\bnew paragraph\b[.,]?\s*"#, with: "\n\n")
+        text = replaceRegex(text, pattern: #"(?i)\s*\bnew bullet(?:\s+point)?\b[.,:]?\s*"#, with: "\n- ")
         text = replaceRegex(text, pattern: #"(?i)\s*\bnew line\b[.,]?\s*"#, with: "\n")
 
         if removeFillers {
@@ -269,7 +339,75 @@ public enum TextCleanupEngine {
         return rules.joined(separator: "\n")
     }
 
-    private static func runLLM(
+    /// Returns true if an LLM backend is configured or Apple Intelligence is available.
+    public static func hasUsableLLM(config: CleanupConfig) -> Bool {
+        switch config.backend {
+        case .appleIntelligence:
+            return isAppleIntelligenceAvailable
+        case .localLLM:
+            return URL(string: config.localEndpoint.trimmingCharacters(in: .whitespacesAndNewlines)) != nil
+                && !config.localModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        case .rulesOnly, .off:
+            return isAppleIntelligenceAvailable
+        }
+    }
+
+    public enum ConnectionTestError: LocalizedError {
+        case invalidEndpoint
+        case httpError(Int, String)
+        case emptyResponse
+        case unavailable(String)
+
+        public var errorDescription: String? {
+            switch self {
+            case .invalidEndpoint: "Invalid endpoint URL"
+            case .httpError(let code, let detail):
+                detail.isEmpty ? "HTTP \(code)" : "HTTP \(code): \(detail)"
+            case .emptyResponse: "Empty response from model"
+            case .unavailable(let reason): reason
+            }
+        }
+    }
+
+    /// Sends a lightweight probe to verify the configured LLM endpoint and measures latency.
+    public static func testConnection(config: CleanupConfig) async -> Result<TimeInterval, Error> {
+        let start = Date()
+        switch config.backend {
+        case .appleIntelligence:
+            guard isAppleIntelligenceAvailable else {
+                return .failure(ConnectionTestError.unavailable(appleIntelligenceStatusDescription))
+            }
+            if let reply = await runAppleFoundationModel(
+                instructions: "Reply with OK.",
+                prompt: "Ping"
+            ), !reply.isEmpty {
+                return .success(Date().timeIntervalSince(start))
+            }
+            return .failure(ConnectionTestError.emptyResponse)
+
+        case .localLLM:
+            do {
+                let reply = try await runHTTPChatOrThrow(
+                    endpoint: config.localEndpoint,
+                    model: config.localModel,
+                    apiKey: config.apiKey,
+                    instructions: "Reply with OK.",
+                    prompt: "Ping"
+                )
+                guard !reply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    return .failure(ConnectionTestError.emptyResponse)
+                }
+                return .success(Date().timeIntervalSince(start))
+            } catch {
+                return .failure(error)
+            }
+
+        case .rulesOnly, .off:
+            return .success(0)
+        }
+    }
+
+    internal static func runLLM(
         backend: CleanupBackend,
         instructions: String,
         prompt: String,
@@ -279,9 +417,10 @@ public enum TextCleanupEngine {
         case .appleIntelligence:
             return await runAppleFoundationModel(instructions: instructions, prompt: prompt)
         case .localLLM:
-            return await runLocalOpenAICompatible(
+            return try? await runHTTPChatOrThrow(
                 endpoint: config.localEndpoint,
                 model: config.localModel,
+                apiKey: config.apiKey,
                 instructions: instructions,
                 prompt: prompt
             )
@@ -309,14 +448,31 @@ public enum TextCleanupEngine {
         return nil
     }
 
-    private static func runLocalOpenAICompatible(
+    internal static func isAnthropicEndpoint(_ url: URL) -> Bool {
+        let host = url.host?.lowercased() ?? ""
+        return host.contains("anthropic.com") || url.path.lowercased().hasSuffix("/v1/messages")
+    }
+
+    private static func runHTTPChatOrThrow(
         endpoint: String,
         model: String,
+        apiKey: String,
         instructions: String,
         prompt: String
-    ) async -> String? {
+    ) async throws -> String {
         guard let url = URL(string: endpoint.trimmingCharacters(in: .whitespacesAndNewlines)) else {
-            return nil
+            throw ConnectionTestError.invalidEndpoint
+        }
+        let cleanKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if isAnthropicEndpoint(url) {
+            return try await runAnthropicMessages(
+                url: url,
+                model: model,
+                apiKey: cleanKey,
+                instructions: instructions,
+                prompt: prompt
+            )
         }
 
         struct ChatMessage: Encodable {
@@ -342,6 +498,9 @@ public enum TextCleanupEngine {
         request.httpMethod = "POST"
         request.timeoutInterval = 12
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        if !cleanKey.isEmpty {
+            request.setValue("Bearer \(cleanKey)", forHTTPHeaderField: "Authorization")
+        }
 
         let payload = ChatRequest(
             model: model,
@@ -352,17 +511,83 @@ public enum TextCleanupEngine {
             ]
         )
 
-        do {
-            request.httpBody = try JSONEncoder().encode(payload)
-            let (data, response) = try await URLSession.shared.data(for: request)
-            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-                return nil
-            }
-            let decoded = try JSONDecoder().decode(ChatResponse.self, from: data)
-            return decoded.choices.first?.message.content
-        } catch {
-            return nil
+        request.httpBody = try JSONEncoder().encode(payload)
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard let http = response as? HTTPURLResponse else {
+            throw ConnectionTestError.emptyResponse
         }
+        guard (200..<300).contains(http.statusCode) else {
+            let snippet = String(data: data.prefix(160), encoding: .utf8) ?? ""
+            throw ConnectionTestError.httpError(http.statusCode, snippet)
+        }
+        let decoded = try JSONDecoder().decode(ChatResponse.self, from: data)
+        guard let content = decoded.choices.first?.message.content else {
+            throw ConnectionTestError.emptyResponse
+        }
+        return content
+    }
+
+    private static func runAnthropicMessages(
+        url: URL,
+        model: String,
+        apiKey: String,
+        instructions: String,
+        prompt: String
+    ) async throws -> String {
+        struct AnthropicMessage: Encodable {
+            let role: String
+            let content: String
+        }
+        struct AnthropicRequest: Encodable {
+            let model: String
+            let max_tokens: Int
+            let temperature: Double
+            let system: String
+            let messages: [AnthropicMessage]
+        }
+        struct AnthropicResponse: Decodable {
+            struct Block: Decodable {
+                let type: String
+                let text: String?
+            }
+            let content: [Block]
+        }
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 12
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
+        if !apiKey.isEmpty {
+            request.setValue(apiKey, forHTTPHeaderField: "x-api-key")
+        }
+
+        let payload = AnthropicRequest(
+            model: model,
+            max_tokens: 1024,
+            temperature: 0.1,
+            system: instructions,
+            messages: [AnthropicMessage(role: "user", content: prompt)]
+        )
+        request.httpBody = try JSONEncoder().encode(payload)
+
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard let http = response as? HTTPURLResponse else {
+            throw ConnectionTestError.emptyResponse
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            let snippet = String(data: data.prefix(160), encoding: .utf8) ?? ""
+            throw ConnectionTestError.httpError(http.statusCode, snippet)
+        }
+        let decoded = try JSONDecoder().decode(AnthropicResponse.self, from: data)
+        let text = decoded.content
+            .filter { $0.type == "text" }
+            .compactMap(\.text)
+            .joined()
+        guard !text.isEmpty else {
+            throw ConnectionTestError.emptyResponse
+        }
+        return text
     }
 
     /// Only passes vocabulary terms to the LLM when a phonetically/orthographically similar

@@ -419,6 +419,172 @@ struct SemVerTests {
     }
 }
 
+@Suite("LLM Providers & Secrets")
+@MainActor
+struct LLMProviderAndSecretsTests {
+    @Test("persists API key with 0600 permissions and applies provider presets")
+    func secretsAndPresets() throws {
+        let suiteName = "com.osskil.tests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        let secretsFile = FileManager.default.temporaryDirectory
+            .appendingPathComponent("osskil-secrets-\(UUID().uuidString).json")
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: secretsFile)
+        }
+
+        let store = SettingsStore(defaults: defaults, secretsFileURL: secretsFile)
+        store.applyProviderPreset(.anthropic)
+        store.localLLMAPIKey = "sk-ant-test-123"
+        store.hasCompletedOnboarding = true
+
+        #expect(store.localLLMEndpoint == LLMProviderPreset.anthropic.defaultEndpoint)
+        #expect(store.localLLMModel == LLMProviderPreset.anthropic.defaultModel)
+        #expect(TextCleanupEngine.isAnthropicEndpoint(URL(string: store.localLLMEndpoint)!) == true)
+        #expect(TextCleanupEngine.isAnthropicEndpoint(URL(string: LLMProviderPreset.openAI.defaultEndpoint)!) == false)
+
+        let attrs = try FileManager.default.attributesOfItem(atPath: secretsFile.path)
+        let perms = attrs[.posixPermissions] as? Int
+        #expect(perms == 0o600)
+
+        let reloaded = SettingsStore(defaults: defaults, secretsFileURL: secretsFile)
+        #expect(reloaded.llmProviderPreset == .anthropic)
+        #expect(reloaded.localLLMAPIKey == "sk-ant-test-123")
+        #expect(reloaded.hasCompletedOnboarding == true)
+    }
+}
+
+@Suite("PhoneticMatcher & DeveloperContext")
+struct PhoneticAndDevContextTests {
+    @Test("encodes phonetics and snaps misheard vocabulary and developer identifiers without mangling stopwords")
+    func phoneticVocabularyAndIdentifiers() {
+        #expect(PhoneticEncoder.encode("Osskil") == PhoneticEncoder.encode("oskil"))
+        #expect(PhoneticEncoder.encode("Elliott") == PhoneticEncoder.encode("Elliot"))
+
+        #expect(CodeIdentifierSplitter.split("DictationController") == ["dictation", "controller"])
+        #expect(CodeIdentifierSplitter.split("live_stream_stabilizer") == ["live", "stream", "stabilizer"])
+        #expect(CodeIdentifierSplitter.split("HTTPSConnection") == ["https", "connection"])
+
+        let vocab = ["Osskil", "SwiftUI", "Kubernetes", "Wispr Flow"]
+        let codeIdents = ["DictationController", "LiveStreamStabilizer", "SettingsView.swift"]
+
+        // Single-word phonetic match (Parakeet without initial_prompt)
+        #expect(
+            PhoneticVocabularyMatcher.apply(to: "Let's test oskil on cubernetis today.", vocabularyTerms: vocab)
+                == "Let's test Osskil on Kubernetes today."
+        )
+
+        // Multi-word -> single-token snap
+        #expect(
+            PhoneticVocabularyMatcher.apply(to: "Building os skill with swift u i.", vocabularyTerms: vocab)
+                == "Building Osskil with SwiftUI."
+        )
+
+        // Spoken code identifiers in dev context
+        #expect(
+            PhoneticVocabularyMatcher.apply(
+                to: "Check dictation controller and live stream stabilizer.",
+                vocabularyTerms: vocab,
+                contextIdentifiers: codeIdents
+            ) == "Check DictationController and LiveStreamStabilizer."
+        )
+
+        // Common English stop-words must NOT be overwritten
+        #expect(
+            PhoneticVocabularyMatcher.apply(
+                to: "Make the file work well with time and data.",
+                vocabularyTerms: ["Makefile", "Datadog"],
+                contextIdentifiers: ["FileManager", "WorkItem"]
+            ) == "Make the file work well with time and data."
+        )
+    }
+
+    @Test("extracts compound code identifiers and resolves project roots")
+    @MainActor
+    func developerContextExtraction() {
+        let snippet = """
+        final class DictationController {
+            let live_stream = LiveStreamStabilizer()
+            // Open SettingsView.swift
+        }
+        """
+        let extracted = DeveloperContextExtractor.extractIdentifiers(from: snippet)
+        #expect(extracted.contains("DictationController"))
+        #expect(extracted.contains("LiveStreamStabilizer"))
+        #expect(extracted.contains("live_stream"))
+        #expect(extracted.contains("SettingsView.swift"))
+        #expect(extracted.contains("SettingsView"))
+
+        let thisFile = #filePath
+        let root = DeveloperContextExtractor.findProjectRoot(from: thisFile)
+        #expect(root != nil)
+        if let root {
+            let projectIdents = DeveloperContextExtractor.scanProjectIdentifiers(at: root)
+            #expect(projectIdents.contains("DictationController") || projectIdents.contains("OsskilCoreTests"))
+        }
+    }
+}
+
+@Suite("VoiceCommandEngine")
+struct VoiceCommandEngineTests {
+    @Test("understands natural-language editing intents rather than exact phrases")
+    func naturalIntentResolution() {
+        // Undo intents
+        #expect(VoiceCommandEngine.parseOffline("Actually never mind, undo what I just said.", hasRecentDictation: true) == .undoLast)
+        #expect(VoiceCommandEngine.parseOffline("Oops get rid of that", hasRecentDictation: true) == .undoLast)
+        #expect(VoiceCommandEngine.parseOffline("Scratch that.", hasRecentDictation: false) == .undoLast)
+        #expect(VoiceCommandEngine.parseOffline("Can you forget what I just wrote?", hasRecentDictation: true) == .undoLast)
+
+        // Replace intents
+        #expect(
+            VoiceCommandEngine.parseOffline("Wait, replace that with let's ship Friday.", hasRecentDictation: true)
+                == .replaceLast(newText: "let's ship Friday.")
+        )
+        #expect(
+            VoiceCommandEngine.parseOffline("Actually change what I just said to good morning", hasRecentDictation: true)
+                == .replaceLast(newText: "good morning")
+        )
+
+        // Rewrite-last intents (no selection needed)
+        if case .rewriteLast(let instr) = VoiceCommandEngine.parseOffline("Can you make what I just said more formal?", hasRecentDictation: true) {
+            #expect(instr.lowercased().contains("more formal"))
+        } else {
+            Issue.record("Expected rewriteLast intent")
+        }
+        if case .rewriteLast(let instr) = VoiceCommandEngine.parseOffline("Turn that into bullet points", hasRecentDictation: true) {
+            #expect(instr.lowercased().contains("bullet points"))
+        } else {
+            Issue.record("Expected rewriteLast intent")
+        }
+
+        // Delete / select intents
+        #expect(VoiceCommandEngine.parseOffline("Remove the last word", hasRecentDictation: false) == .deleteLastWord)
+        #expect(VoiceCommandEngine.parseOffline("Delete the last sentence", hasRecentDictation: false) == .deleteLastSentence)
+        #expect(VoiceCommandEngine.parseOffline("Highlight the last sentence", hasRecentDictation: false) == .selectLastSentence)
+        #expect(VoiceCommandEngine.parseOffline("Select what I just wrote", hasRecentDictation: true) == .selectLast)
+
+        // Formatting intents
+        #expect(VoiceCommandEngine.parseOffline("New bullet fix the login timeout", hasRecentDictation: false) == .insertBullet(text: "fix the login timeout"))
+        #expect(VoiceCommandEngine.parseOffline("Add a bullet point", hasRecentDictation: false) == .insertBullet(text: nil))
+        #expect(VoiceCommandEngine.parseOffline("Start a new paragraph", hasRecentDictation: false) == .insertNewParagraph)
+
+        // Normal dictation should NOT trigger contextual commands when there is no recent dictation
+        #expect(VoiceCommandEngine.parseOffline("Change that to Tuesday.", hasRecentDictation: false) == nil)
+        #expect(VoiceCommandEngine.parseOffline("Let's fix that bug tomorrow.", hasRecentDictation: true) == nil)
+
+        // LLM JSON parser
+        #expect(
+            VoiceCommandEngine.parseLLMIntentJSON(#"{"intent":"rewrite_last","payload":"make it warmer"}"#)
+                == .rewriteLast(instruction: "make it warmer")
+        )
+        #expect(VoiceCommandEngine.parseLLMIntentJSON(#"{"intent":"dictate","payload":""}"#) == nil)
+
+        // Last sentence length helper
+        #expect(TextInjector.lastSentenceLength(in: "First sentence. Second sentence.") == "Second sentence.".count)
+        #expect(TextInjector.lastSentenceLength(in: "Line one\nLine two") == "Line two".count)
+    }
+}
+
 @Suite("SpeechEngine Integration")
 struct SpeechEngineIntegrationTests {
     private static func synthesizeHelloWorld() throws -> [Float] {
