@@ -34,6 +34,15 @@ public enum PillMode: Equatable {
     case notice(String)
 }
 
+/// System-wide count of mouse clicks. Comparing two readings shows whether the user clicked in
+/// between, and so may have moved the caret. Don't use a global `NSEvent` monitor for this: it
+/// stopped Osskil's own windows from receiving clicks.
+private func currentClickCount() -> UInt32 {
+    [CGEventType.leftMouseDown, .rightMouseDown].reduce(0) {
+        $0 &+ CGEventSource.counterForEventType(.combinedSessionState, eventType: $1)
+    }
+}
+
 /// One dictation, from key press until its text is in place.
 @MainActor
 private final class DictationSession {
@@ -48,9 +57,18 @@ private final class DictationSession {
 
     var stabilizer = LiveStreamStabilizer()
     /// Live preview text currently in the target field, ending at the caret.
-    var streamedText = ""
+    var streamedText = "" {
+        didSet {
+            if oldValue.isEmpty { clicksAtFirstStream = currentClickCount() }
+        }
+    }
+    private var clicksAtFirstStream: UInt32 = 0
+    /// The user typed after live text appeared.
+    var userTyped = false
     /// The user typed or clicked after live text appeared, so the caret may have moved.
-    var userInterfered = false
+    var userInterfered: Bool {
+        !streamedText.isEmpty && (userTyped || currentClickCount() != clicksAtFirstStream)
+    }
 
     var duration: TimeInterval = 0
     var samples: [Float]?
@@ -83,8 +101,11 @@ private struct RecentInsertion {
     let appPID: pid_t?
     let method: TextInjector.InsertionMethod
     let insertedAt = Date()
+    private let clicksAtInsertion = currentClickCount()
+    /// The user typed, or we moved the caret, since.
+    var caretMoved = false
     /// No typing or clicking since, so `text` still ends at the caret.
-    var isUntouched = true
+    var isUntouched: Bool { !caretMoved && currentClickCount() == clicksAtInsertion }
 }
 
 @MainActor
@@ -117,7 +138,6 @@ public final class DictationController: ObservableObject {
     private var deviceWatcher: AudioDeviceWatcher?
     private var wakeObserver: NSObjectProtocol?
 
-    private var clickMonitor: Any?
 
     private var stateMachine = HoldKeyStateMachine()
     private var noticeTask: Task<Void, Never>?
@@ -273,12 +293,8 @@ public final class DictationController: ObservableObject {
         }
 
         hotkeyMonitor.onKeystroke = { [weak self] keystroke in
-            self?.noteUserInput()
+            self?.noteTyping()
             self?.keyboardLearner.handleKeystroke(keystroke)
-        }
-
-        clickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
-            MainActor.assumeIsolated { self?.noteUserInput() }
         }
 
         Publishers.CombineLatest3(
@@ -429,10 +445,10 @@ public final class DictationController: ObservableObject {
     }
 
     /// The caret may have moved, so text we inserted can no longer be edited by counting backspaces.
-    private func noteUserInput() {
-        recentInsertion?.isUntouched = false
+    private func noteTyping() {
+        recentInsertion?.caretMoved = true
         for session in pendingSessions + [recordingSession].compactMap({ $0 }) where !session.streamedText.isEmpty {
-            session.userInterfered = true
+            session.userTyped = true
         }
     }
 
@@ -1005,7 +1021,7 @@ public final class DictationController: ObservableObject {
             }
             await injector.selectBackward(count: recent.text.count)
             // The caret now covers the text, so counting backspaces from it would be wrong.
-            recentInsertion?.isUntouched = false
+            recentInsertion?.caretMoved = true
             session.notice = "Selected last dictation"
 
         case .selectLastSentence:
@@ -1014,7 +1030,7 @@ public final class DictationController: ObservableObject {
                 return
             }
             await injector.selectBackward(count: count)
-            recentInsertion?.isUntouched = false
+            recentInsertion?.caretMoved = true
             session.notice = "Selected last sentence"
 
         case .insertBullet(let payload):
