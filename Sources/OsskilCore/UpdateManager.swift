@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import Foundation
 
 public enum SemVer {
@@ -29,12 +30,14 @@ public struct ReleaseInfo: Equatable, Sendable {
     public let version: String
     public let releaseURL: URL
     public let zipAssetURL: URL?
+    public let checksumsURL: URL?
 
-    public init(tagName: String, version: String, releaseURL: URL, zipAssetURL: URL?) {
+    public init(tagName: String, version: String, releaseURL: URL, zipAssetURL: URL?, checksumsURL: URL? = nil) {
         self.tagName = tagName
         self.version = version
         self.releaseURL = releaseURL
         self.zipAssetURL = zipAssetURL
+        self.checksumsURL = checksumsURL
     }
 }
 
@@ -169,11 +172,14 @@ public final class UpdateManager: NSObject, ObservableObject {
             let zipAsset = decoded.assets.first(where: { $0.name.lowercased().hasSuffix(".zip") })
             let zipURL = zipAsset.flatMap { URL(string: $0.browser_download_url) }
 
+            let checksums = decoded.assets.first(where: { $0.name == "SHA256SUMS.txt" })
+
             let info = ReleaseInfo(
                 tagName: decoded.tag_name,
                 version: remoteVersion,
                 releaseURL: releaseURL,
-                zipAssetURL: zipURL
+                zipAssetURL: zipURL,
+                checksumsURL: checksums.flatMap { URL(string: $0.browser_download_url) }
             )
             state = .available(info)
         } catch {
@@ -189,6 +195,15 @@ public final class UpdateManager: NSObject, ObservableObject {
         // If running outside a .app bundle (e.g. `swift run`) or no zip asset exists, open release page.
         let bundlePath = Bundle.main.bundlePath
         guard bundlePath.hasSuffix(".app"), let zipURL = info.zipAssetURL else {
+            NSWorkspace.shared.open(info.releaseURL)
+            return
+        }
+
+        // Check now: once the app has quit for the swap, a failure can't be reported. macOS runs apps
+        // opened straight from Downloads or a disk image from a read-only "translocated" copy.
+        let parent = (bundlePath as NSString).deletingLastPathComponent
+        guard !bundlePath.contains("/AppTranslocation/"), FileManager.default.isWritableFile(atPath: parent) else {
+            state = .failed("Can't update in place. Move Osskil to Applications, or download the update manually.")
             NSWorkspace.shared.open(info.releaseURL)
             return
         }
@@ -215,38 +230,87 @@ public final class UpdateManager: NSObject, ObservableObject {
         activeRelease = nil
     }
 
-    private func finishInstall(downloadedZipURL: URL, release: ReleaseInfo) {
+    private enum InstallError: LocalizedError {
+        case missingChecksum
+        case checksumMismatch
+        case extractionFailed
+        case invalidApp
+
+        var errorDescription: String? {
+            switch self {
+            case .missingChecksum: "This release has no checksum to verify"
+            case .checksumMismatch: "The download doesn't match its published checksum"
+            case .extractionFailed: "Failed to extract update archive"
+            case .invalidApp: "The update archive doesn't contain a valid Osskil.app"
+            }
+        }
+    }
+
+    /// Finds the SHA-256 for `filename` in `shasum -a 256` output.
+    nonisolated static func checksum(for filename: String, in sums: String) -> String? {
+        for line in sums.split(whereSeparator: \.isNewline) {
+            let parts = line.split(separator: " ", omittingEmptySubsequences: true)
+            guard parts.count == 2, parts[0].count == 64 else { continue }
+            if parts[1].drop(while: { $0 == "*" }) == filename {
+                return parts[0].lowercased()
+            }
+        }
+        return nil
+    }
+
+    nonisolated private static func run(_ tool: String, _ arguments: [String]) throws -> Bool {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: tool)
+        process.arguments = arguments
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        try process.run()
+        process.waitUntilExit()
+        return process.terminationStatus == 0
+    }
+
+    /// Verifies and unpacks the archive, returning the new app. Slow, so runs off the main thread.
+    nonisolated private static func unpack(_ zip: URL, expectedSHA256: String, into stagingDir: URL) throws -> URL {
+        let digest = SHA256.hash(data: try Data(contentsOf: zip, options: .mappedIfSafe))
+        guard digest.map({ String(format: "%02x", $0) }).joined() == expectedSHA256 else {
+            throw InstallError.checksumMismatch
+        }
+        try FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+        guard try run("/usr/bin/ditto", ["-xk", zip.path, stagingDir.path]) else {
+            throw InstallError.extractionFailed
+        }
+        let app = stagingDir.appendingPathComponent("Osskil.app")
+        guard Bundle(url: app)?.bundleIdentifier == "com.osskil.app",
+              try run("/usr/bin/codesign", ["--verify", "--deep", "--strict", app.path]) else {
+            throw InstallError.invalidApp
+        }
+        return app
+    }
+
+    private func finishInstall(downloadedZipURL: URL, release: ReleaseInfo) async {
         state = .installing(release)
 
         let targetAppPath = Bundle.main.bundlePath
         let pid = ProcessInfo.processInfo.processIdentifier
         let stagingDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("osskil-update-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: downloadedZipURL) }
 
         do {
-            try FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)
-
-            let unzip = Process()
-            unzip.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
-            unzip.arguments = ["-xk", downloadedZipURL.path, stagingDir.path]
-            try unzip.run()
-            unzip.waitUntilExit()
-            try? FileManager.default.removeItem(at: downloadedZipURL)
-
-            guard unzip.terminationStatus == 0 else {
-                try? FileManager.default.removeItem(at: stagingDir)
-                state = .failed("Failed to extract update archive")
-                return
+            guard let sumsURL = release.checksumsURL, let zipName = release.zipAssetURL?.lastPathComponent else {
+                throw InstallError.missingChecksum
             }
-
-            let extractedApp = stagingDir.appendingPathComponent("Osskil.app")
-            guard FileManager.default.fileExists(atPath: extractedApp.path) else {
-                try? FileManager.default.removeItem(at: stagingDir)
-                state = .failed("Osskil.app missing from update archive")
-                return
+            let (sums, response) = try await URLSession.shared.data(from: sumsURL)
+            guard (response as? HTTPURLResponse)?.statusCode == 200,
+                  let expected = Self.checksum(for: zipName, in: String(decoding: sums, as: UTF8.self)) else {
+                throw InstallError.missingChecksum
             }
+            let extractedApp = try await Task.detached {
+                try Self.unpack(downloadedZipURL, expectedSHA256: expected, into: stagingDir)
+            }.value
 
-            // Detached swap helper: waits for this PID to exit, swaps the bundle, and relaunches.
+            // Detached swap helper: waits for this PID to exit, swaps the bundle, and relaunches
+            // (the old version if the swap failed).
             let script = """
             PID=$1
             SRC=$2
@@ -258,6 +322,7 @@ public final class UpdateManager: NSObject, ObservableObject {
             mv "$DST" "$DST.old" && mv "$SRC" "$DST" && rm -rf "$DST.old" || {
                 [ -d "$DST.old" ] && mv "$DST.old" "$DST"
                 rm -rf "$STAGE"
+                open "$DST"
                 exit 1
             }
             rm -rf "$STAGE"
@@ -288,7 +353,7 @@ extension UpdateManager: URLSessionDownloadDelegate {
         guard totalBytesExpectedToWrite > 0 else { return }
         let fraction = Double(totalBytesWritten) / Double(totalBytesExpectedToWrite)
         Task { @MainActor in
-            guard let info = self.activeRelease else { return }
+            guard downloadTask === self.downloadTask, let info = self.activeRelease else { return }
             self.state = .downloading(info, min(max(fraction, 0), 1))
         }
     }
@@ -302,6 +367,7 @@ extension UpdateManager: URLSessionDownloadDelegate {
             .appendingPathComponent("osskil-release-\(UUID().uuidString).zip")
         let result: Result<URL, Error>
         do {
+            try validateDownload(downloadTask, at: location, minimumBytes: 1)
             try FileManager.default.moveItem(at: location, to: tempZip)
             result = .success(tempZip)
         } catch {
@@ -309,6 +375,10 @@ extension UpdateManager: URLSessionDownloadDelegate {
         }
 
         Task { @MainActor in
+            guard downloadTask === self.downloadTask else {
+                try? FileManager.default.removeItem(at: tempZip)
+                return
+            }
             let release = self.activeRelease
             self.downloadTask = nil
             self.downloadSession?.finishTasksAndInvalidate()
@@ -318,7 +388,7 @@ extension UpdateManager: URLSessionDownloadDelegate {
             guard let release else { return }
             switch result {
             case .success(let zipURL):
-                self.finishInstall(downloadedZipURL: zipURL, release: release)
+                await self.finishInstall(downloadedZipURL: zipURL, release: release)
             case .failure(let error):
                 self.state = .failed(error.localizedDescription)
             }
@@ -333,6 +403,7 @@ extension UpdateManager: URLSessionDownloadDelegate {
         guard let error else { return }
         if (error as NSError).code == NSURLErrorCancelled { return }
         Task { @MainActor in
+            guard task === self.downloadTask else { return }
             self.downloadTask = nil
             self.downloadSession?.finishTasksAndInvalidate()
             self.downloadSession = nil

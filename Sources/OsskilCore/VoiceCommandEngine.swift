@@ -15,6 +15,8 @@ public enum VoiceCommandIntent: Equatable, Sendable {
 }
 
 /// Resolves natural-language voice commands by intent rather than brittle exact phrases.
+/// Commands edit or delete text the user already has, so an utterance that could plausibly be
+/// ordinary dictation is typed rather than executed.
 /// Uses a zero-latency offline intent parser first, and optionally consults the configured LLM
 /// for ambiguous short utterances right after a dictation.
 public enum VoiceCommandEngine {
@@ -30,7 +32,6 @@ public enum VoiceCommandEngine {
     ]
 
     private static let deicticLastTargets: [String] = [
-        "that", "it", "this",
         "last dictation", "the last dictation", "my last dictation",
         "last message", "the last message", "my last message",
         "last line", "the last line",
@@ -39,6 +40,12 @@ public enum VoiceCommandEngine {
         "last thing", "the last thing",
         "what i just said", "what i just wrote", "what i just typed", "what i just dictated",
         "everything i just said", "everything i just wrote",
+    ]
+
+    /// Verbs that count as undo when followed by a bare "that". "Remove that" or "cancel that" are
+    /// just as likely to be something the user is dictating to someone else.
+    private static let undoThatVerbs: Set<String> = [
+        "scratch", "undo", "scrap", "erase", "delete", "forget",
     ]
 
     /// Quick check used during live streaming so likely voice commands don't flicker into the cursor.
@@ -62,7 +69,7 @@ public enum VoiceCommandEngine {
             let contextualPrefixes = [
                 "replace that", "change that", "swap that", "rewrite that", "rephrase that", "reword that",
                 "make that", "make what i just", "turn that", "translate that", "shorten that",
-                "get rid of that", "take that back", "forget that", "scrap that", "never mind",
+                "get rid of that", "take that back", "forget that", "scrap that",
             ]
             if contextualPrefixes.contains(where: { stripped.hasPrefix($0) }) {
                 return true
@@ -143,28 +150,24 @@ public enum VoiceCommandEngine {
         }
         if hasRecentDictation && matchesRegex(
             stripped,
-            pattern: #"^(?:select|highlight)\s+(?:that|it|what i just (?:said|wrote|typed|dictated)|(?:the\s+|my\s+)?last\s+(?:dictation|message|line|thing|bit))$"#
+            pattern: #"^(?:select|highlight)\s+(?:that|what i just (?:said|wrote|typed|dictated)|(?:the\s+|my\s+)?last\s+(?:dictation|message|line|thing|bit))$"#
         ) {
             return .selectLast
         }
 
         // 4. Undo / scratch intent by natural phrasing.
-        if stripped == "undo" || stripped == "take that back" || stripped == "get rid of that"
-            || stripped == "get rid of what i just said" || stripped == "get rid of what i just wrote" {
+        if stripped == "undo" {
             return .undoLast
         }
-        if hasRecentDictation && (normalized == "never mind" || normalized == "nevermind"
-            || normalized == "actually never mind" || normalized == "actually nevermind") {
-            return .undoLast
-        }
-        for verb in undoVerbs {
-            if stripped.hasPrefix(verb + " ") {
+        if hasRecentDictation {
+            if ["take that back", "get rid of that", "get rid of what i just said", "get rid of what i just wrote"]
+                .contains(stripped) {
+                return .undoLast
+            }
+            for verb in undoVerbs where stripped.hasPrefix(verb + " ") {
                 let rest = String(stripped.dropFirst(verb.count + 1))
-                if deicticLastTargets.contains(rest) {
-                    // For softer verbs like "forget it" / "drop it", require recent dictation.
-                    if hasRecentDictation || verb == "scratch" || verb == "undo" {
-                        return .undoLast
-                    }
+                if deicticLastTargets.contains(rest) || (rest == "that" && undoThatVerbs.contains(verb)) {
+                    return .undoLast
                 }
             }
         }
@@ -181,7 +184,7 @@ public enum VoiceCommandEngine {
         // 6. Rewrite last dictation intent (without needing manual text selection):
         //    "make that more formal", "turn what I just said into bullet points",
         //    "shorten that", "translate that to Spanish", "rephrase that more casually"
-        if let instruction = extractRewriteInstruction(from: trimmedOriginal, normalizedStripped: stripped) {
+        if let instruction = extractRewriteInstruction(from: trimmedOriginal) {
             return .rewriteLast(instruction: instruction)
         }
 
@@ -242,10 +245,19 @@ public enum VoiceCommandEngine {
         return nil
     }
 
+    /// Phrases that can only mean the previous dictation, unlike a bare "that" or "it".
+    private static let explicitTarget =
+        #"(?:what i just (?:said|wrote|typed|dictated)|(?:the\s+|my\s+)?last\s+(?:dictation|message|line|sentence|thing))"#
+    private static let politeLead = #"(?i)^(?:(?:um|uh|wait|actually|no|sorry|oops|please|can you|could you|just)[,\s]+)*"#
+    private static let correctiveLead = #"(?i)^(?:(?:um|uh)[,\s]+)*(?:(?:wait|actually|no|sorry|oops)[,\s]+)+"#
+
     private static func extractReplacementPayload(from original: String) -> String? {
         let patterns: [String] = [
-            #"(?i)^(?:(?:um|uh|wait|actually|no|sorry|oops|please|can you|just)[,\s]+)*(?:replace|change|swap|switch)\s+(?:that|it|what i just (?:said|wrote|typed|dictated)|(?:the\s+|my\s+)?last\s+(?:dictation|message|line|sentence|thing))\s+(?:with|to|for)\s+(.+)$"#,
-            #"(?i)^(?:(?:um|uh|wait|actually|no|sorry|oops)[,\s]+)*(?:i meant to say|i meant|make that say|say)\s+(.+)$"#,
+            politeLead + #"(?:replace|change|swap|switch)\s+"# + explicitTarget + #"\s+(?:with|to|for)\s+(.+)$"#,
+            politeLead + #"(?:replace|swap)\s+that\s+with\s+(.+)$"#,
+            // "Change that to Tuesday" is often dictated to someone else, so require "no, ..." or similar.
+            correctiveLead + #"(?:change|switch)\s+that\s+to\s+(.+)$"#,
+            correctiveLead + #"(?:i meant to say|make that say)\s+(.+)$"#,
         ]
         for pattern in patterns {
             if let captured = firstCaptureGroup(in: original, pattern: pattern) {
@@ -258,29 +270,26 @@ public enum VoiceCommandEngine {
         return nil
     }
 
-    private static func extractRewriteInstruction(from original: String, normalizedStripped: String) -> String? {
+    /// Words that show the request is about the writing itself, not about whatever "that" refers to.
+    private static let writingWord =
+        #"(?:(?:in)?formal(?:ly)?|casual(?:ly)?|concise(?:ly)?|short(?:er)?|longer|brief(?:er)?|friendl(?:y|ier)|polite(?:ly|r)?|professional(?:ly)?|warmer|bullets?|bulleted|numbered|list|e-?mail|tweet|paragraphs?|sentences?|grammar|spelling|tone|punctuation|phrasing|wording|typos?|casing|capitali[sz]ation|uppercase|lowercase|title case)"#
+
+    private static func extractRewriteInstruction(from original: String) -> String? {
+        let verbs = #"(?:rewrite|rephrase|reword|translate|shorten|tighten|expand|polish|clean up|fix|summarize|simplify)"#
+        // Only small connecting words may sit between "that" and the writing word, so
+        // "make that button shorter" is dictation while "make that a bit shorter" is a command.
+        let connectors = #"(?:(?:a|an|the|bit|little|lot|more|less|much|even|slightly|sound|be|into|to|in|as|so|for|with|its|clean|nice|proper|and)\s+)*"#
         let patterns: [String] = [
-            // "make that more concise", "make what I just said friendlier"
-            #"(?i)^(?:(?:um|uh|wait|actually|please|can you|could you|just)[,\s]+)*(make\s+(?:that|it|what i just (?:said|wrote|typed|dictated)|(?:the\s+|my\s+)?last\s+(?:dictation|message|sentence|line))\s+.+)$"#,
-            // "turn that into bullet points", "convert that to a numbered list"
-            #"(?i)^(?:(?:um|uh|wait|actually|please|can you|could you|just)[,\s]+)*((?:turn|convert|format)\s+(?:that|it|what i just (?:said|wrote|typed|dictated)|(?:the\s+|my\s+)?last\s+(?:dictation|message|sentence|line))\s+(?:into|to|as)\s+.+)$"#,
-            // "rewrite/rephrase/reword/translate/shorten/expand/polish/fix/summarize that..."
-            #"(?i)^(?:(?:um|uh|wait|actually|please|can you|could you|just)[,\s]+)*((?:rewrite|rephrase|reword|translate|shorten|tighten|expand|polish|clean up|fix|summarize|simplify)\s+(?:that|it|what i just (?:said|wrote|typed|dictated)|(?:the\s+|my\s+)?last\s+(?:dictation|message|sentence|line))(?:\s+.*)?)$"#,
+            politeLead + #"(make\s+"# + explicitTarget + #"\s+.+)$"#,
+            politeLead + #"((?:turn|convert|format)\s+"# + explicitTarget + #"\s+(?:into|to|as)\s+.+)$"#,
+            politeLead + "(" + verbs + #"\s+"# + explicitTarget + #"(?:\s+.*|[.!?]*))$"#,
+            politeLead + #"((?:make|turn|convert|format|"# + verbs + #")\s+(?:that|it)\s+"# + connectors + writingWord + #"(?:\s+"# + writingWord + #")*\b(?:\s+points?)?(?:\s+(?:and|please)\b.*)?[.!?]?)$"#,
+            politeLead + #"(translate\s+(?:that|it)\s+(?:to|into|in)\s+[\p{L} ]+[.!?]?)$"#,
+            politeLead + #"((?:rewrite|rephrase|reword|shorten|polish)\s+that[.!?]?)$"#,
         ]
         for pattern in patterns {
             if let captured = firstCaptureGroup(in: original, pattern: pattern) {
-                let cleaned = captured.trimmingCharacters(in: .whitespacesAndNewlines)
-                // Avoid misclassifying "make that work" / "fix that bug" when it's clearly domain talk:
-                // Only reject if it doesn't look like a writing/style/transform request?
-                // Actually, guard "fix that <noun>" unless it mentions grammar/spelling/tone/punctuation/phrasing.
-                if normalizedStripped.hasPrefix("fix ") {
-                    let writingWords = ["grammar", "spelling", "tone", "punctuation", "phrasing", "wording", "typos", "typo", "casing", "capitalization"]
-                    let lower = cleaned.lowercased()
-                    if lower != "fix that" && lower != "fix it" && !writingWords.contains(where: { lower.contains($0) }) {
-                        return nil
-                    }
-                }
-                return cleaned
+                return captured.trimmingCharacters(in: .whitespacesAndNewlines)
             }
         }
         return nil
@@ -342,10 +351,11 @@ public enum VoiceCommandEngine {
         \(transcript)
         """
 
-        guard let reply = await TextCleanupEngine.runLLM(
+        guard let reply = try? await TextCleanupEngine.runLLM(
             backend: effectiveBackend,
             instructions: systemPrompt,
             prompt: userPrompt,
+            timeout: 5,
             config: config
         ) else {
             return nil

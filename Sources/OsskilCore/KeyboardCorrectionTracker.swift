@@ -115,8 +115,10 @@ public struct KeyboardCorrectionEngine: Sendable {
 
     /// Evaluates the current virtual buffer after a short idle pause.
     public mutating func finalizeOnPause() -> DetectedCorrection? {
-        guard isArmed, (didDelete || didTypeAfterChange) else { return nil }
+        // Only deleting so far means the user is still deciding what to type.
+        guard isArmed, didTypeAfterChange else { return nil }
         let result = finalizeIfCorrected()
+        if let result, result.looksUnfinished { return nil }
         disarm()
         return result
     }

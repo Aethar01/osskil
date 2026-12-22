@@ -210,52 +210,6 @@ public enum TextInsertionMode: String, CaseIterable, Identifiable, Codable, Send
     }
 }
 
-/// Stores sensitive credentials (such as LLM API keys) in a `0600`-permissioned file
-/// inside Application Support rather than UserDefaults, avoiding macOS Keychain prompt spam
-/// on ad-hoc developer builds.
-public enum SecretStore {
-    public static var defaultFileURL: URL {
-        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-        return base.appendingPathComponent("Osskil/secrets.json")
-    }
-
-    public static func read(key: String, fileURL: URL = defaultFileURL) -> String {
-        guard FileManager.default.fileExists(atPath: fileURL.path),
-              let data = try? Data(contentsOf: fileURL),
-              let dict = try? JSONDecoder().decode([String: String].self, from: data) else {
-            return ""
-        }
-        return dict[key] ?? ""
-    }
-
-    public static func write(key: String, value: String, fileURL: URL = defaultFileURL) {
-        var dict: [String: String] = [:]
-        if FileManager.default.fileExists(atPath: fileURL.path),
-           let data = try? Data(contentsOf: fileURL),
-           let existing = try? JSONDecoder().decode([String: String].self, from: data) {
-            dict = existing
-        }
-        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty {
-            dict.removeValue(forKey: key)
-        } else {
-            dict[key] = trimmed
-        }
-
-        do {
-            try FileManager.default.createDirectory(
-                at: fileURL.deletingLastPathComponent(),
-                withIntermediateDirectories: true
-            )
-            let data = try JSONEncoder().encode(dict)
-            try data.write(to: fileURL, options: .atomic)
-            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
-        } catch {
-            // Non-fatal persistence failure.
-        }
-    }
-}
-
 @MainActor
 public final class SettingsStore: ObservableObject {
     public static let systemDefaultDevice = "default"
@@ -295,9 +249,7 @@ public final class SettingsStore: ObservableObject {
         static let hasCompletedOnboarding = "osskil.hasCompletedOnboarding"
     }
 
-    private static let apiKeySecretKey = "llm_api_key"
     private let defaults: UserDefaults
-    private let secretsFileURL: URL
 
     @Published public var holdKey: HoldKeyOption {
         didSet { defaults.set(holdKey.rawValue, forKey: Keys.holdKey) }
@@ -386,10 +338,6 @@ public final class SettingsStore: ObservableObject {
         didSet { defaults.set(localLLMModel, forKey: Keys.localLLMModel) }
     }
 
-    @Published public var localLLMAPIKey: String {
-        didSet { SecretStore.write(key: Self.apiKeySecretKey, value: localLLMAPIKey, fileURL: secretsFileURL) }
-    }
-
     @Published public var enableSmartSpacing: Bool {
         didSet { defaults.set(enableSmartSpacing, forKey: Keys.enableSmartSpacing) }
     }
@@ -454,18 +402,38 @@ public final class SettingsStore: ObservableObject {
             formatLists: formatLists,
             localEndpoint: localLLMEndpoint,
             localModel: localLLMModel,
-            apiKey: localLLMAPIKey
+            language: language
         )
     }
 
     @Published public var launchAtLogin: Bool
 
-    public init(
-        defaults: UserDefaults = .standard,
-        secretsFileURL: URL = SecretStore.defaultFileURL
-    ) {
+    /// Versions up to 0.2.0 supported cloud LLMs. Drops their settings so text stays on this Mac.
+    private static func removeCloudLLMSettings(from defaults: UserDefaults) {
+        let endpoint = defaults.string(forKey: Keys.localLLMEndpoint)
+        let model = defaults.string(forKey: Keys.localLLMModel)
+        let usedCloud = endpoint.map { LocalLLMPolicy.localURL(from: $0) == nil } == true
+            || model.map(LocalLLMPolicy.isCloudModel) == true
+        guard usedCloud else { return }
+
+        for key in [Keys.llmProviderPreset, Keys.localLLMEndpoint, Keys.localLLMModel] {
+            defaults.removeObject(forKey: key)
+        }
+        // Fall back to the default backend instead of a local server that may not be installed.
+        if defaults.string(forKey: Keys.cleanupBackend) == CleanupBackend.localLLM.rawValue {
+            defaults.removeObject(forKey: Keys.cleanupBackend)
+        }
+    }
+
+    /// Deletes the cloud API key file written by versions up to 0.2.0.
+    public static func removeStoredAPIKeys() {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+        try? FileManager.default.removeItem(at: base.appendingPathComponent("Osskil/secrets.json"))
+    }
+
+    public init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
-        self.secretsFileURL = secretsFileURL
+        Self.removeCloudLLMSettings(from: defaults)
 
         if defaults.object(forKey: Keys.holdKey) != nil,
            let saved = HoldKeyOption(rawValue: defaults.integer(forKey: Keys.holdKey)) {
@@ -550,7 +518,6 @@ public final class SettingsStore: ObservableObject {
         self.formatLists = defaults.object(forKey: Keys.formatLists) as? Bool ?? true
         self.localLLMEndpoint = defaults.string(forKey: Keys.localLLMEndpoint) ?? LLMProviderPreset.ollama.defaultEndpoint
         self.localLLMModel = defaults.string(forKey: Keys.localLLMModel) ?? LLMProviderPreset.ollama.defaultModel
-        self.localLLMAPIKey = SecretStore.read(key: Self.apiKeySecretKey, fileURL: secretsFileURL)
         self.enableSmartSpacing = defaults.object(forKey: Keys.enableSmartSpacing) as? Bool ?? true
         self.enablePerAppStyle = defaults.object(forKey: Keys.enablePerAppStyle) as? Bool ?? true
         self.enableContextPrompt = defaults.object(forKey: Keys.enableContextPrompt) as? Bool ?? true

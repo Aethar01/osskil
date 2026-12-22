@@ -29,10 +29,10 @@ If macOS blocks an unsigned build on first launch, go to **System Settings -> Pr
 
 - Real-time streaming insertion as you speak
 - Parakeet TDT v3 and Whisper models on Metal GPU
-- On-device cleanup and in-place selection rewrite
+- On-device cleanup and in-place selection rewrite (Apple Intelligence, or Ollama / LM Studio on your Mac)
 - Personal dictionary with automatic correction learning
 - Custom voice snippets and built-in `"scratch that"` undo
-- 100% local (no cloud audio, no account)
+- 100% local: audio and text never leave your Mac, and there is no account. The only network use is downloading models and checking GitHub for updates.
 
 ## Build from Source
 

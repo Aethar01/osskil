@@ -64,6 +64,7 @@ struct OsskilApp: App {
     private let onboardingWindow = OnboardingWindowController()
 
     init() {
+        SettingsStore.removeStoredAPIKeys()
         let controller = DictationController()
         _controller = StateObject(wrappedValue: controller)
 

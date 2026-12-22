@@ -419,38 +419,258 @@ struct SemVerTests {
     }
 }
 
-@Suite("LLM Providers & Secrets")
+@Suite("Local-only LLM")
 @MainActor
-struct LLMProviderAndSecretsTests {
-    @Test("persists API key with 0600 permissions and applies provider presets")
-    func secretsAndPresets() throws {
+struct LocalLLMTests {
+    @Test("accepts only servers on this Mac")
+    func loopbackOnly() {
+        for endpoint in [
+            "http://127.0.0.1:11434/v1/chat/completions", "http://localhost:1234/v1/chat/completions",
+            "http://[::1]:8080/v1", " http://127.0.0.2/v1 ",
+        ] {
+            #expect(LocalLLMPolicy.localURL(from: endpoint) != nil, "\(endpoint)")
+        }
+        for endpoint in [
+            "https://api.openai.com/v1/chat/completions", "https://api.anthropic.com/v1/messages",
+            "http://192.168.1.20:11434/v1", "http://127.0.0.1.example.com/v1", "http://localhost.example.com/v1",
+            "http://localhost@example.com/v1", "http://127.example.com", "ftp://localhost/", "localhost:11434", "",
+        ] {
+            #expect(LocalLLMPolicy.localURL(from: endpoint) == nil, "\(endpoint)")
+        }
+        #expect(LLMProviderPreset.allCases.allSatisfy { LocalLLMPolicy.localURL(from: $0.defaultEndpoint) != nil })
+        #expect(LocalLLMPolicy.isCloudModel("gpt-oss:120b-cloud"))
+        #expect(!LocalLLMPolicy.isCloudModel("qwen2.5:3b"))
+    }
+
+    @Test("refuses to send text to a remote endpoint")
+    func refusesRemote() async {
+        let config = CleanupConfig(backend: .localLLM, localEndpoint: "https://api.openai.com/v1/chat/completions")
+        #expect(!TextCleanupEngine.hasUsableLLM(config: config))
+        guard case .failure(TextCleanupEngine.LLMError.notLocal) = await TextCleanupEngine.testConnection(config: config) else {
+            Issue.record("Expected notLocal")
+            return
+        }
+    }
+
+    @Test("drops cloud settings saved by earlier versions and keeps local ones")
+    func migratesCloudSettings() {
         let suiteName = "com.osskil.tests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
-        let secretsFile = FileManager.default.temporaryDirectory
-            .appendingPathComponent("osskil-secrets-\(UUID().uuidString).json")
-        defer {
-            defaults.removePersistentDomain(forName: suiteName)
-            try? FileManager.default.removeItem(at: secretsFile)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        defaults.set("openAI", forKey: "osskil.llmProviderPreset")
+        defaults.set("https://api.openai.com/v1/chat/completions", forKey: "osskil.localLLMEndpoint")
+        defaults.set("gpt-4o-mini", forKey: "osskil.localLLMModel")
+        defaults.set("localLLM", forKey: "osskil.cleanupBackend")
+
+        let migrated = SettingsStore(defaults: defaults)
+        #expect(migrated.llmProviderPreset == .ollama)
+        #expect(migrated.localLLMEndpoint == LLMProviderPreset.ollama.defaultEndpoint)
+        #expect(migrated.localLLMModel == LLMProviderPreset.ollama.defaultModel)
+        #expect(migrated.cleanupBackend != .localLLM)
+
+        migrated.cleanupBackend = .localLLM
+        migrated.applyProviderPreset(.lmStudio)
+        let reloaded = SettingsStore(defaults: defaults)
+        #expect(reloaded.cleanupBackend == .localLLM)
+        #expect(reloaded.llmProviderPreset == .lmStudio)
+        #expect(reloaded.localLLMEndpoint == LLMProviderPreset.lmStudio.defaultEndpoint)
+    }
+}
+
+@Suite("Ordinary speech is left alone")
+struct PassthroughTests {
+    @Test("cleanup keeps every word", arguments: [
+        "Call me at 555 555 1234.",
+        "I know that that works.",
+        "She had had enough.",
+        "It was very very good.",
+        "Do you know what I mean, it's hard.",
+        "That's what I mean by that.",
+        "It's good, I mean, it's fine.",
+        "I can actually make that work.",
+        "I'm sorry I mean no harm.",
+        "We launched a new line of products.",
+        "Start the new paragraph with a question.",
+        "She was taken to the ER last night.",
+        "Edit the .env file.",
+        "Er ist heute hier.",
+        "Eu tenho um carro.",
+        "Meet at five thirty, actually make that six.",
+    ])
+    func cleanupIsLossless(sentence: String) {
+        #expect(RuleBasedCleanup.clean(sentence) == sentence)
+    }
+
+    @Test("cleanup still removes hesitations and corrects like for like", arguments: [
+        ("It was, um, good.", "It was, good."),
+        ("It was good, um.", "It was good."),
+        ("That works. Um. Then we ship.", "That works. Then we ship."),
+        ("Send it to Bob, no wait, Alice.", "Send it to Alice."),
+        ("Let's meet Tuesday, I mean Wednesday.", "Let's meet Wednesday."),
+        ("Order 5, no wait, 6 boxes.", "Order 6 boxes."),
+    ])
+    func cleanupStillWorks(input: String, expected: String) {
+        #expect(RuleBasedCleanup.clean(input) == expected)
+    }
+
+    @Test("messages right after a dictation are typed, not run as commands", arguments: [
+        "Say hi to your mom for me.",
+        "I meant to call you yesterday.",
+        "No, I meant the other file.",
+        "Make that button blue.",
+        "Make that button more formal.",
+        "Make it work on Safari.",
+        "Make it quick.",
+        "Change it to use Postgres.",
+        "Change that to Tuesday.",
+        "Rewrite it in Rust.",
+        "Forget it.",
+        "Clear it.",
+        "Cancel that.",
+        "Never mind.",
+        "Fix it.",
+        "Summarize that article for me.",
+        "Turn that into a component.",
+    ])
+    func notCommands(sentence: String) {
+        #expect(VoiceCommandEngine.parseOffline(sentence, hasRecentDictation: true) == nil)
+    }
+
+    @Test("clear editing requests still work")
+    func stillCommands() {
+        func parse(_ s: String) -> VoiceCommandIntent? { VoiceCommandEngine.parseOffline(s, hasRecentDictation: true) }
+        #expect(parse("Scratch that.") == .undoLast)
+        #expect(parse("Delete that.") == .undoLast)
+        #expect(parse("No, change that to Tuesday.") == .replaceLast(newText: "Tuesday."))
+        #expect(parse("Sorry, I meant to say hello.") == .replaceLast(newText: "hello."))
+        for request in [
+            "Make that shorter.", "Make it a bit more formal.", "Rephrase that more casually.", "Rewrite that.",
+            "Translate that to Spanish.", "Fix that grammar.", "Turn it into a bulleted list.",
+            "Shorten what I just said.",
+        ] {
+            #expect(parse(request) == .rewriteLast(instruction: request), "\(request)")
         }
+        // Without a recent dictation this would send a blind ⌘Z.
+        #expect(VoiceCommandEngine.parseOffline("Delete that.", hasRecentDictation: false) == nil)
+    }
 
-        let store = SettingsStore(defaults: defaults, secretsFileURL: secretsFile)
-        store.applyProviderPreset(.anthropic)
-        store.localLLMAPIKey = "sk-ant-test-123"
-        store.hasCompletedOnboarding = true
+    @Test("changing your mind is not learned as a spelling rule", arguments: [
+        ("Let's meet Tuesday at noon", "Let's meet Thursday at noon"),
+        ("I can go today", "I can't go today"),
+        ("Meet at 15 today", "Meet at 16 today"),
+        ("I like their house", "I like there house"),
+        ("Do it now please", "Do it not please"),
+        ("Tell John about it", "Tell Joan about it"),
+        ("See you tomorrow then", "See you tommorow then"),
+        ("Give it to us now", "Give it to US now"),
+    ])
+    func notLearned(inserted: String, edited: String) {
+        #expect(CorrectionDetector.detect(inserted: inserted, edited: edited) == nil)
+    }
 
-        #expect(store.localLLMEndpoint == LLMProviderPreset.anthropic.defaultEndpoint)
-        #expect(store.localLLMModel == LLMProviderPreset.anthropic.defaultModel)
-        #expect(TextCleanupEngine.isAnthropicEndpoint(URL(string: store.localLLMEndpoint)!) == true)
-        #expect(TextCleanupEngine.isAnthropicEndpoint(URL(string: LLMProviderPreset.openAI.defaultEndpoint)!) == false)
+    @Test("a term misheard as a real word is remembered without rewriting that word")
+    func realWordsAreNotRules() {
+        let correction = CorrectionDetector.detect(inserted: "Ask cloud about it", edited: "Ask Claude about it")
+        #expect(correction == DetectedCorrection(spoken: "cloud", replacement: "Claude"))
+        #expect(correction?.isSafeAsRule == false)
+        #expect(DetectedCorrection(spoken: "oskil", replacement: "Osskil").isSafeAsRule)
+        #expect(DetectedCorrection(spoken: "whisper flow", replacement: "Wispr Flow").isSafeAsRule)
 
-        let attrs = try FileManager.default.attributesOfItem(atPath: secretsFile.path)
-        let perms = attrs[.posixPermissions] as? Int
-        #expect(perms == 0o600)
+        #expect(
+            PhoneticVocabularyMatcher.apply(to: "Deploy it to the cloud today.", vocabularyTerms: ["Claude"])
+                == "Deploy it to the cloud today."
+        )
+    }
 
-        let reloaded = SettingsStore(defaults: defaults, secretsFileURL: secretsFile)
-        #expect(reloaded.llmProviderPreset == .anthropic)
-        #expect(reloaded.localLLMAPIKey == "sk-ant-test-123")
-        #expect(reloaded.hasCompletedOnboarding == true)
+    @Test("pausing halfway through a correction learns nothing")
+    func unfinishedCorrection() {
+        var engine = KeyboardCorrectionEngine()
+        engine.arm(insertedText: "Hello my name is Elliot")
+        _ = engine.handle(KeystrokeEvent(keyCode: UInt16(kVK_Delete), flags: [], characters: ""))
+        #expect(engine.finalizeOnPause() == nil)
+        #expect(engine.isArmed)
+
+        // Finishing the word afterwards still counts.
+        for ch in ["t", "t"] {
+            _ = engine.handle(KeystrokeEvent(keyCode: UInt16(kVK_ANSI_T), flags: [], characters: ch))
+        }
+        #expect(engine.finalizeOnPause() == DetectedCorrection(spoken: "Elliot", replacement: "Elliott"))
+    }
+
+    @Test("names keep their capital mid-sentence and stray brackets don't swallow text")
+    func casingAndBrackets() {
+        let context = AppContextSnapshot(textBeforeCursor: "Yesterday I met")
+        #expect(
+            ContextFormatter.format("Sarah in London.", context: context, enableSmartSpacing: true, enablePerAppStyle: true)
+                == " Sarah in London."
+        )
+        #expect(TranscriptCleaner.clean("Open paren ( and the rest.") == "Open paren ( and the rest.")
+    }
+
+    @Test("LLM output is checked against what was said")
+    func llmOutput() {
+        let list = "1. Buy milk\n2. Buy eggs\n3. Buy bread"
+        #expect(
+            TextCleanupEngine.sanitizeCleanupOutput(list, original: "First buy milk, second buy eggs, third buy bread.")
+                == list
+        )
+        #expect(
+            TextCleanupEngine.sanitizeCleanupOutput("The capital is Paris.", original: "What's the capital of France?")
+                == nil
+        )
+    }
+}
+
+@Suite("Overlapping dictations")
+struct OverlappingDictationTests {
+    @Test("a new recording can start while the previous one is processing")
+    func recordsWhileTranscribing() {
+        var sm = HoldKeyStateMachine()
+        _ = sm.handleHoldModifierChanged(isDown: true, now: 1, minHold: 0.3)
+        _ = sm.handleHoldModifierChanged(isDown: false, now: 2, minHold: 0.3)
+        #expect(sm.handleHoldModifierChanged(isDown: true, now: 2.5, minHold: 0.3) == .startRecording)
+
+        // The first one finishing must not interrupt the second.
+        sm.markTranscriptionFinished()
+        #expect(sm.phase == .recording)
+        #expect(sm.handleHoldModifierChanged(isDown: false, now: 4, minHold: 0.3) == .stopAndTranscribe)
+        sm.markTranscriptionFinished()
+        #expect(sm.phase == .idle)
+    }
+
+    @Test("a stray tap while processing doesn't cancel the earlier dictation")
+    func tapWhileTranscribing() {
+        var sm = HoldKeyStateMachine()
+        _ = sm.handleToggle(now: 1)
+        _ = sm.handleToggle(now: 2)
+        _ = sm.handleHoldModifierChanged(isDown: true, now: 3, minHold: 0.3)
+        #expect(sm.handleHoldModifierChanged(isDown: false, now: 3.1, minHold: 0.3) == .discardRecording)
+        #expect(sm.phase == .transcribing)
+        #expect(sm.handleCancel() == .cancel)
+        #expect(sm.phase == .idle)
+    }
+}
+
+@Suite("Typing and updates")
+struct TypingAndUpdateTests {
+    @Test("typing chunks never split an emoji")
+    func chunksKeepSurrogatePairs() {
+        let line = String(repeating: "a", count: 15) + "😀 done"
+        let chunks = TextInjector.typingChunks(line)
+        #expect(chunks.allSatisfy { !String(decoding: $0, as: UTF16.self).contains("\u{FFFD}") })
+        #expect(chunks.map { String(decoding: $0, as: UTF16.self) }.joined() == line)
+    }
+
+    @Test("finds the checksum for the exact file")
+    func parsesChecksums() {
+        let zip = String(repeating: "a", count: 64)
+        let dmg = String(repeating: "B", count: 64)
+        let sums = "\(dmg)  Osskil-arm64.dmg\n\(zip)  Osskil-arm64.zip\n"
+        #expect(UpdateManager.checksum(for: "Osskil-arm64.zip", in: sums) == zip)
+        #expect(UpdateManager.checksum(for: "Osskil-arm64.dmg", in: sums) == dmg.lowercased())
+        #expect(UpdateManager.checksum(for: "other.zip", in: sums) == nil)
+        #expect(UpdateManager.checksum(for: "Osskil-arm64.zip", in: "Not Found") == nil)
     }
 }
 
@@ -648,5 +868,12 @@ struct SpeechEngineIntegrationTests {
         let text = try await engine.transcribe(samples: samples, language: "en")
         #expect(text.lowercased().contains("hello"))
         #expect(text.lowercased().contains("world"))
+
+        // Cancelling a live preview must not abort the final pass that follows it.
+        let preview = Task { try await engine.transcribe(samples: samples, language: "en") }
+        preview.cancel()
+        let final = try await engine.transcribe(samples: samples, language: "en")
+        #expect(final == text)
+        await #expect(throws: WhisperEngineError.self) { try await preview.value }
     }
 }

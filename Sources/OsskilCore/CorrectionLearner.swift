@@ -10,6 +10,19 @@ public struct DetectedCorrection: Equatable, Sendable {
         self.spoken = spoken
         self.replacement = replacement
     }
+
+    /// Whether `spoken` can be rewritten to `replacement` everywhere from now on. When `spoken` is a
+    /// normal word ("cloud" -> "Claude"), only the new term should be remembered.
+    public var isSafeAsRule: Bool {
+        spoken.contains(" ")
+            || CorrectionDetector.compactAlphanumeric(spoken) == CorrectionDetector.compactAlphanumeric(replacement)
+            || !CommonWords.isCommon(spoken)
+    }
+
+    /// True if the edit only removes characters from the end, as when the user paused mid-correction.
+    public var looksUnfinished: Bool {
+        replacement.count < spoken.count && spoken.lowercased().hasPrefix(replacement.lowercased())
+    }
 }
 
 /// Pure word-level diff & similarity detector that identifies when a user edits
@@ -122,8 +135,12 @@ public enum CorrectionDetector {
                     return nil
                 }
             }
-            let sim = similarity(spokenCompact, replacementCompact)
-            guard sim >= 0.45 else { return nil }
+            // "15" -> "16" is a change of mind, never a spelling fix.
+            if (spokenCompact + replacementCompact).contains(where: \.isNumber) { return nil }
+            guard similarity(spokenCompact, replacementCompact) >= 0.45,
+                  isSpellingFix(spoken: spoken, replacement: replacement) else {
+                return nil
+            }
         } else {
             // Pure capitalization / punctuation / spacing change (e.g. "osskil" -> "Osskil", "swift ui" -> "SwiftUI").
             // Ignore plain sentence-start capitalization of common words.
@@ -132,9 +149,43 @@ public enum CorrectionDetector {
                 && replacement == spoken.capitalized && !spoken.contains(" ") {
                 return nil
             }
+            if CommonWords.isCommon(spoken) {
+                // "can not" -> "cannot", "apple" -> "Apple": one edit says nothing about the next use.
+                let capitals = replacement.filter(\.isUppercase).count
+                let isDistinctive = capitals >= 2 && !PhoneticVocabularyMatcher.stopWords.contains(spokenCompact)
+                guard isDistinctive || (capitals >= 1 && spoken.contains(" ") && !replacement.contains(" ")) else {
+                    return nil
+                }
+            }
         }
 
         return DetectedCorrection(spoken: spoken, replacement: replacement)
+    }
+
+    /// Separates fixing a misheard term ("oskil" -> "Osskil") from choosing a different word
+    /// ("Tuesday" -> "Thursday", "can" -> "can't"), which must never become a rule.
+    private static func isSpellingFix(spoken: String, replacement: String) -> Bool {
+        let isKnown = replacement.split(separator: " ").allSatisfy { CommonWords.isSpelledCorrectly(String($0)) }
+        guard isKnown else {
+            // An unknown lowercase word replacing a real one is more likely a typo than a term.
+            let looksLikeTypo = replacement == replacement.lowercased()
+                && !spoken.contains(" ") && CommonWords.isCommon(spoken)
+            return !looksLikeTypo
+        }
+
+        // Both are real words, so only accept names that sound the same ("Elliot" -> "Elliott").
+        let from = compactAlphanumeric(spoken)
+        let to = compactAlphanumeric(replacement)
+        let stopWords = PhoneticVocabularyMatcher.stopWords
+        guard replacement.first?.isUppercase == true,
+              !stopWords.contains(from), !stopWords.contains(to),
+              PhoneticEncoder.encode(from) == PhoneticEncoder.encode(to) else {
+            return false
+        }
+        if spoken.first?.isUppercase == true {
+            return similarity(from, to) >= 0.8 && !CommonWords.isCommon(replacement)
+        }
+        return similarity(from, to) >= 0.6
     }
 
     private static func isSimpleInflection(_ a: String, _ b: String) -> Bool {
@@ -172,7 +223,7 @@ public enum CorrectionDetector {
         return s.trimmingCharacters(in: trimSet)
     }
 
-    private static func compactAlphanumeric(_ s: String) -> String {
+    static func compactAlphanumeric(_ s: String) -> String {
         String(s.lowercased().filter { $0.isLetter || $0.isNumber })
     }
 
@@ -182,6 +233,7 @@ public enum CorrectionDetector {
         let rhs = Array(b)
         let maxLen = max(lhs.count, rhs.count)
         guard maxLen > 0 else { return 1.0 }
+        guard !lhs.isEmpty, !rhs.isEmpty else { return 0 }
 
         var prev = Array(0...rhs.count)
         var curr = [Int](repeating: 0, count: rhs.count + 1)
@@ -280,17 +332,14 @@ public final class CorrectionLearner {
                 } else if hasSeenChange {
                     stableCycles += 1
                     if stableCycles >= 3 { // ~1.8s settle pause
-                        if let editedSlice = CorrectionDetector.extractEditedSlice(
+                        let correction = CorrectionDetector.extractEditedSlice(
                             postInsertField: postInsertField,
                             inserted: insertedText,
                             afterField: current
-                        ),
-                        let correction = CorrectionDetector.detect(
-                            inserted: insertedText,
-                            edited: editedSlice
-                        ) {
-                            onLearned(correction)
-                        }
+                        ).flatMap { CorrectionDetector.detect(inserted: insertedText, edited: $0) }
+                        // Paused partway through retyping a word: keep watching.
+                        if let correction, correction.looksUnfinished { continue }
+                        if let correction { onLearned(correction) }
                         return
                     }
                 }

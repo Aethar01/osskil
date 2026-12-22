@@ -85,6 +85,28 @@ public struct WhisperModelSpec: Identifiable, Hashable, Sendable {
     ]
 }
 
+/// Rejects responses that aren't the requested file, such as an error page.
+func validateDownload(_ task: URLSessionTask, at location: URL, minimumBytes: Int) throws {
+    let status = (task.response as? HTTPURLResponse)?.statusCode ?? 0
+    guard (200..<300).contains(status) else {
+        throw DownloadError.badStatus(status)
+    }
+    let size = try location.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+    guard size >= minimumBytes else { throw DownloadError.incomplete }
+}
+
+enum DownloadError: LocalizedError {
+    case badStatus(Int)
+    case incomplete
+
+    var errorDescription: String? {
+        switch self {
+        case .badStatus(let code): "Download failed (HTTP \(code))"
+        case .incomplete: "The downloaded file is incomplete. Try again."
+        }
+    }
+}
+
 @MainActor
 public final class ModelManager: NSObject, ObservableObject {
     @Published public private(set) var downloadingModelID: String?
@@ -219,6 +241,7 @@ extension ModelManager: URLSessionDownloadDelegate {
         guard totalBytesExpectedToWrite > 0 else { return }
         let fraction = Double(totalBytesWritten) / Double(totalBytesExpectedToWrite)
         Task { @MainActor in
+            guard downloadTask === self.downloadTask else { return }
             self.downloadProgress = min(max(fraction, 0), 1)
         }
     }
@@ -232,6 +255,8 @@ extension ModelManager: URLSessionDownloadDelegate {
             .appendingPathComponent(UUID().uuidString + ".bin")
         let copyResult: Result<URL, Error>
         do {
+            // The smallest model in the catalog is over 100 MB.
+            try validateDownload(downloadTask, at: location, minimumBytes: 50_000_000)
             try FileManager.default.moveItem(at: location, to: tempCopy)
             copyResult = .success(tempCopy)
         } catch {
@@ -239,7 +264,11 @@ extension ModelManager: URLSessionDownloadDelegate {
         }
 
         Task { @MainActor in
-            guard let targetURL = self.activeTargetURL else { return }
+            // Ignore a cancelled download finishing late, or it would be saved under the new name.
+            guard downloadTask === self.downloadTask, let targetURL = self.activeTargetURL else {
+                try? FileManager.default.removeItem(at: tempCopy)
+                return
+            }
             let completion = self.activeCompletion
             self.downloadingModelID = nil
             self.downloadProgress = 0
@@ -278,6 +307,7 @@ extension ModelManager: URLSessionDownloadDelegate {
         guard let error else { return }
         if (error as NSError).code == NSURLErrorCancelled { return }
         Task { @MainActor in
+            guard task === self.downloadTask else { return }
             let completion = self.activeCompletion
             self.downloadingModelID = nil
             self.downloadProgress = 0

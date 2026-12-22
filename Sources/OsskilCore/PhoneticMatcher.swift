@@ -236,7 +236,7 @@ public enum PhoneticVocabularyMatcher {
     }
 
     /// High-frequency English words that must never be fuzzily overwritten by single-word candidates.
-    private static let stopWords: Set<String> = [
+    static let stopWords: Set<String> = [
         "a", "about", "after", "all", "also", "an", "and", "any", "are", "as", "at",
         "back", "be", "because", "been", "before", "build", "but", "by",
         "call", "can", "change", "check", "class", "clear", "close", "code", "come", "could",
@@ -492,7 +492,7 @@ public enum PhoneticVocabularyMatcher {
                 if word == candidate.canonical {
                     return nil
                 }
-                if candidate.isExplicitVocabulary || !isStop {
+                if candidate.isExplicitVocabulary || (!isStop && !CommonWords.isCommon(word)) {
                     return candidate.canonical
                 }
                 continue
@@ -525,6 +525,8 @@ public enum PhoneticVocabularyMatcher {
             }
         }
 
+        // Sounding alike isn't enough to overwrite a real word ("cloud" is not "Claude").
+        if bestCanonical != nil && CommonWords.isCommon(word) { return nil }
         return bestCanonical
     }
 

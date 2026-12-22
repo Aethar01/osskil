@@ -343,6 +343,21 @@ private struct GeneralPage: View {
                         .frame(width: 170)
                     }
 
+                    if settings.holdKey != .none {
+                        CardDivider()
+
+                        ControlRow("Minimum hold") {
+                            HStack(spacing: 8) {
+                                Slider(value: $settings.minHoldSeconds, in: 0.1...1.0, step: 0.1)
+                                    .frame(width: 120)
+                                Text(String(format: "%.1f s", settings.minHoldSeconds))
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 34, alignment: .trailing)
+                            }
+                        }
+                    }
+
                     CardDivider()
 
                     ControlRow("Toggle shortcut") {
@@ -393,6 +408,11 @@ private struct GeneralPage: View {
                         }
                         .labelsHidden()
                         .frame(width: 145)
+                    }
+                    if case .ready(_, .parakeet) = controller.modelState {
+                        Text("Parakeet detects the language itself. This setting applies to Whisper models.")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
                     }
                 }
 
@@ -446,9 +466,15 @@ private struct GeneralPage: View {
                                 .disabled(isTestingLLM)
                             }
 
-                            SecureField(settings.llmProviderPreset.apiKeyPlaceholder, text: $settings.localLLMAPIKey)
-                                .textFieldStyle(.roundedBorder)
-                                .controlSize(.small)
+                            if LocalLLMPolicy.localURL(from: settings.localLLMEndpoint) == nil {
+                                Text("Only servers on this Mac are allowed (localhost or 127.0.0.1).")
+                                    .font(.caption2)
+                                    .foregroundStyle(OsskilTheme.amber)
+                            } else if LocalLLMPolicy.isCloudModel(settings.localLLMModel) {
+                                Text("This model runs in the cloud. Choose one that runs on this Mac.")
+                                    .font(.caption2)
+                                    .foregroundStyle(OsskilTheme.amber)
+                            }
 
                             if let status = llmTestStatus {
                                 Text(status)
@@ -459,6 +485,20 @@ private struct GeneralPage: View {
                         }
                         .padding(.top, 10)
                     }
+
+                    if settings.cleanupBackend != .off {
+                        CardDivider()
+
+                        ToggleRow("Remove filler words", isOn: $settings.removeFillers)
+
+                        CardDivider()
+
+                        ToggleRow("Resolve self-corrections", isOn: $settings.resolveSelfCorrections)
+                    }
+
+                    CardDivider()
+
+                    ToggleRow("Smart spacing and casing", isOn: $settings.enableSmartSpacing)
 
                     CardDivider()
 
@@ -1150,7 +1190,7 @@ private extension CleanupBackend {
     var compactName: String {
         switch self {
         case .appleIntelligence: "Apple On-Device"
-        case .localLLM: "Local / Cloud API"
+        case .localLLM: "Local LLM"
         case .rulesOnly: "Rules Only"
         case .off: "Off"
         }

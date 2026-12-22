@@ -21,7 +21,6 @@ public enum BuiltInVoiceCommand: Equatable, Sendable {
         "scratch that",
         "undo that",
         "undo last dictation",
-        "delete that",
     ]
 
     public static func detect(in transcript: String) -> BuiltInVoiceCommand? {

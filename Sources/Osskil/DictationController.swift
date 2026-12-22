@@ -34,6 +34,59 @@ public enum PillMode: Equatable {
     case notice(String)
 }
 
+/// One dictation, from key press until its text is in place.
+@MainActor
+private final class DictationSession {
+    var context: AppContextSnapshot
+    let pipeline: TextPipeline
+    let isRewrite: Bool
+    let startedAt = Date()
+    /// App that receives the text.
+    var targetPID: pid_t?
+    /// An earlier dictation was still processing, so `context` may predate its text.
+    var needsFreshContext: Bool
+
+    var stabilizer = LiveStreamStabilizer()
+    /// Live preview text currently in the target field, ending at the caret.
+    var streamedText = ""
+    /// The user typed or clicked after live text appeared, so the caret may have moved.
+    var userInterfered = false
+
+    var duration: TimeInterval = 0
+    var samples: [Float]?
+    var liveTask: Task<Void, Never>?
+    var finalTask: Task<Void, Never>?
+    var isCancelled = false
+    /// Shown once the session ends.
+    var notice: String?
+
+    init(
+        context: AppContextSnapshot,
+        pipeline: TextPipeline,
+        isRewrite: Bool,
+        targetPID: pid_t?,
+        needsFreshContext: Bool
+    ) {
+        self.context = context
+        self.pipeline = pipeline
+        self.isRewrite = isRewrite
+        self.targetPID = targetPID
+        self.needsFreshContext = needsFreshContext
+    }
+}
+
+/// The last text Osskil put in a field, which voice commands can undo or replace.
+private struct RecentInsertion {
+    let text: String
+    /// What `text` replaced, restored by "undo that".
+    let replaced: String
+    let appPID: pid_t?
+    let method: TextInjector.InsertionMethod
+    let insertedAt = Date()
+    /// No typing or clicking since, so `text` still ends at the caret.
+    var isUntouched = true
+}
+
 @MainActor
 public final class DictationController: ObservableObject {
     public let settings: SettingsStore
@@ -64,21 +117,19 @@ public final class DictationController: ObservableObject {
     private var deviceWatcher: AudioDeviceWatcher?
     private var wakeObserver: NSObjectProtocol?
 
+    private var clickMonitor: Any?
+
     private var stateMachine = HoldKeyStateMachine()
-    private var stabilizer = LiveStreamStabilizer()
-    private var transcriptionTask: Task<Void, Never>?
-    private var liveStreamTask: Task<Void, Never>?
     private var noticeTask: Task<Void, Never>?
     private var permissionPollTask: Task<Void, Never>?
-    private var recordingStartedAt: Date?
-    private var activeContext = AppContextSnapshot()
-    private var targetAppPID: pid_t?
-    private var isRewriteSession = false
-    private var lastStreamedText = ""
-    private var lastInsertedText = ""
-    private var lastInsertedAppPID: pid_t?
-    private var lastInsertedAt: Date?
-    private var lastInsertedViaPaste = false
+
+    private var recordingSession: DictationSession?
+    /// Released, but the recorder is still capturing the last syllable.
+    private var trailingSession: DictationSession?
+    /// Finished recordings still being transcribed or inserted, oldest first.
+    private var pendingSessions: [DictationSession] = []
+    private var recentInsertion: RecentInsertion?
+    private var didReportCleanupFailure = false
     private var cancellables: Set<AnyCancellable> = []
 
     public init(
@@ -217,21 +268,17 @@ public final class DictationController: ObservableObject {
     // MARK: - Setup
 
     private func setupBindings() {
-        hotkeyMonitor.isDictationActive = { [weak self] in
-            guard let self else { return false }
-            return self.phase != .idle
-        }
-
-        hotkeyMonitor.onEvent = { [weak self] event in
-            self?.handleHotkeyEvent(event)
-        }
-
-        hotkeyMonitor.shouldTrackKeystrokes = { [weak self] in
-            self?.keyboardLearner.isArmed ?? false
+        hotkeyMonitor.onEvent = { [weak self] event, time in
+            self?.handleHotkeyEvent(event, at: time)
         }
 
         hotkeyMonitor.onKeystroke = { [weak self] keystroke in
+            self?.noteUserInput()
             self?.keyboardLearner.handleKeystroke(keystroke)
+        }
+
+        clickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+            MainActor.assumeIsolated { self?.noteUserInput() }
         }
 
         Publishers.CombineLatest3(
@@ -336,6 +383,9 @@ public final class DictationController: ObservableObject {
                 }
                 if trusted && !self.hotkeyMonitor.isRunning {
                     self.startHotkeyMonitorIfTrusted()
+                } else if !trusted && self.hotkeyMonitor.isRunning {
+                    self.hotkeyMonitor.stop()
+                    self.hotkeyActive = false
                 }
             }
         }
@@ -343,20 +393,19 @@ public final class DictationController: ObservableObject {
 
     // MARK: - State Machine Execution
 
-    private func handleHotkeyEvent(_ event: HotkeyEvent) {
-        let now = ProcessInfo.processInfo.systemUptime
+    private func handleHotkeyEvent(_ event: HotkeyEvent, at time: TimeInterval) {
         let action: DictationAction?
         switch event {
         case .holdModifierChanged(let isDown):
             action = stateMachine.handleHoldModifierChanged(
                 isDown: isDown,
-                now: now,
+                now: time,
                 minHold: settings.minHoldSeconds
             )
         case .otherKeyOrModifierPressed:
             action = stateMachine.handleOtherKeyOrModifierPressed()
         case .toggleTriggered:
-            action = stateMachine.handleToggle(now: now)
+            action = stateMachine.handleToggle(now: time)
         case .escapePressed:
             action = stateMachine.handleCancel()
         }
@@ -372,34 +421,50 @@ public final class DictationController: ObservableObject {
             beginRecording()
         case .stopAndTranscribe:
             finishRecordingAndTranscribe()
+        case .discardRecording:
+            discardRecording()
         case .cancel:
-            abortEverything(playSound: phase == .recording)
+            abortEverything()
         }
     }
+
+    /// The caret may have moved, so text we inserted can no longer be edited by counting backspaces.
+    private func noteUserInput() {
+        recentInsertion?.isUntouched = false
+        for session in pendingSessions + [recordingSession].compactMap({ $0 }) where !session.streamedText.isEmpty {
+            session.userInterfered = true
+        }
+    }
+
+    private var frontmostPID: pid_t? {
+        NSWorkspace.shared.frontmostApplication?.processIdentifier
+    }
+
+    // MARK: - Recording
 
     private func beginRecording() {
         noticeTask?.cancel()
         learner.cancel()
         keyboardLearner.cancel()
-        stabilizer.reset()
+        if let trailingSession {
+            // Collect its audio before the recorder is reused.
+            captureTrailingAudio(of: trailingSession)
+        }
 
         guard case .ready = modelState else {
-            stateMachine.markRecordingFailed()
-            phase = .idle
             switch modelState {
             case .loading:
-                showNotice("Model still loading…")
+                failRecording("Model still loading…")
             case .missing:
-                showNotice("No speech model found. Open Settings.")
+                failRecording("No speech model found. Open Settings.")
             default:
-                showNotice("Speech model unavailable")
+                failRecording("Speech model unavailable")
             }
             return
         }
 
         if Permissions.microphoneStatus == .notDetermined {
-            stateMachine.markRecordingFailed()
-            phase = .idle
+            failRecording(nil)
             Task {
                 let granted = await Permissions.requestMicrophoneAccess()
                 self.refreshPermissions()
@@ -410,15 +475,16 @@ public final class DictationController: ObservableObject {
             return
         }
 
-        activeContext = ContextInspector.capture(enableDevContext: settings.enableDevContext)
-        targetAppPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
-        lastStreamedText = ""
-        isRewriteSession = settings.enableSelectionRewrite
-            && (activeContext.selectedText?.trimmingCharacters(in: .whitespacesAndNewlines).count ?? 0) >= 2
-
-        let deviceUID = AudioDeviceManager.resolveDeviceUID(
-            preferredName: settings.inputDeviceName,
-            fallbackOnClamshell: settings.fallbackOnClamshell
+        let context = ContextInspector.capture(enableDevContext: settings.enableDevContext)
+        let hasPending = !pendingSessions.isEmpty
+        let selection = context.selectedText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let session = DictationSession(
+            context: context,
+            pipeline: TextPipeline(settings: settings, vocabulary: vocabulary, context: context),
+            // Pending text is about to land in the field, so its selection won't survive.
+            isRewrite: settings.enableSelectionRewrite && selection.count >= 2 && !hasPending,
+            targetPID: frontmostPID,
+            needsFreshContext: hasPending
         )
 
         do {
@@ -426,9 +492,13 @@ public final class DictationController: ObservableObject {
                 mediaDucking.pauseIfPlaying()
             }
             if settings.enableSoundEffects {
-                soundFeedback.play(isRewriteSession ? .rewriteStart : .start)
+                soundFeedback.play(session.isRewrite ? .rewriteStart : .start)
             }
 
+            let deviceUID = AudioDeviceManager.resolveDeviceUID(
+                preferredName: settings.inputDeviceName,
+                fallbackOnClamshell: settings.fallbackOnClamshell
+            )
             try recorder.start(deviceUID: deviceUID) { [weak self] level in
                 Task { @MainActor [weak self] in
                     guard let self, self.phase == .recording else { return }
@@ -436,762 +506,646 @@ public final class DictationController: ObservableObject {
                     self.pillController.updateLevel(self.audioLevel)
                 }
             }
-            recordingStartedAt = Date()
-            phase = .recording
-            audioLevel = 0
-            let mode: PillMode = isRewriteSession ? .rewriting : .listening
-            pillMode = mode
-            pillController.show(mode: mode)
-
-            if settings.enableLiveStreaming && !isRewriteSession {
-                startLiveStreamingLoop()
-            }
         } catch {
-            mediaDucking.resumeIfPausedByUs()
-            stateMachine.markRecordingFailed()
-            phase = .idle
-            showNotice(error.localizedDescription)
+            failRecording(error.localizedDescription)
+            return
+        }
+
+        recordingSession = session
+        audioLevel = 0
+        syncPhase()
+        if settings.enableLiveStreaming && !session.isRewrite {
+            startLiveStreaming(session, after: pendingSessions.last?.finalTask)
         }
     }
 
-    private func recentInsertedText(for pid: pid_t?) -> String? {
-        guard !lastInsertedText.isEmpty,
-              let insertedAt = lastInsertedAt,
-              Date().timeIntervalSince(insertedAt) <= 90 else {
-            return nil
-        }
-        if let pid, let lastPID = lastInsertedAppPID, pid != lastPID {
-            return nil
-        }
-        return lastInsertedText
+    private func failRecording(_ message: String?) {
+        mediaDucking.resumeIfPausedByUs()
+        stateMachine.markRecordingFailed()
+        syncPhase()
+        if let message { showNotice(message) }
     }
 
-    private func recordInserted(text: String, appPID: pid_t?, viaPaste: Bool) {
-        lastInsertedText = text
-        lastInsertedAppPID = appPID
-        lastInsertedAt = Date()
-        lastInsertedViaPaste = viaPaste
-    }
-
-    private func clearRecentInserted() {
-        lastInsertedText = ""
-        lastInsertedAppPID = nil
-        lastInsertedAt = nil
-        lastInsertedViaPaste = false
-    }
-
-    private func startLiveStreamingLoop() {
-        liveStreamTask?.cancel()
-        let context = activeContext
-        let expectedPID = targetAppPID
-        let language = settings.language
-        let trimSilence = settings.enableVADTrimming
-        let smartSpacing = settings.enableSmartSpacing
-        let perAppStyle = settings.enablePerAppStyle
-        let removeFillers = settings.removeFillers
-        let resolveSelfCorrections = settings.resolveSelfCorrections
-        let phoneticEnabled = settings.enablePhoneticMatching
-        let voiceCommandsEnabled = settings.enableVoiceCommands
-        let hasRecent = recentInsertedText(for: expectedPID) != nil
-
-        let vocabPrompt = vocabulary.buildWhisperPrompt(basePrompt: settings.prompt)
-        let contextHints = (settings.enableContextPrompt && context.bundleID != Bundle.main.bundleIdentifier)
-            ? context.promptHints
-            : []
-        let fullPrompt = ([vocabPrompt] + contextHints).filter { !$0.isEmpty }.joined(separator: ", ")
-        let vocabTerms = vocabulary.entries.map(\.replacement)
-        let codeIdents = (settings.enableDevContext && context.bundleID != Bundle.main.bundleIdentifier)
-            ? context.codeIdentifiers
-            : []
-        let protectedWords = Set((vocabTerms + contextHints + codeIdents).map { $0.lowercased() })
-
+    private func startLiveStreaming(_ session: DictationSession, after previous: Task<Void, Never>?) {
+        let pipeline = session.pipeline
         // Parakeet runs ~50ms per tick; Whisper needs slightly more breathing room.
-        let pollIntervalMs = (speechEngine.activeKind == .parakeet) ? 340 : 750
+        let pollInterval = Duration.milliseconds(speechEngine.activeKind == .parakeet ? 340 : 750)
 
-        liveStreamTask = Task { @MainActor [weak self] in
+        session.liveTask = Task { @MainActor [weak self] in
+            await previous?.value
             var lastSampleCount = 0
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .milliseconds(pollIntervalMs))
-                guard let self, !Task.isCancelled, self.phase == .recording else { return }
-
+            while true {
+                try? await Task.sleep(for: pollInterval)
+                guard let self, !Task.isCancelled, self.recordingSession === session else { return }
+                // Once the user edits by hand, leave the field alone until the final result.
+                if session.userInterfered { return }
                 // Stop streaming into the field if the user switched apps mid-recording.
-                if let expectedPID,
-                   NSWorkspace.shared.frontmostApplication?.processIdentifier != expectedPID {
+                guard self.frontmostPID == session.targetPID else { continue }
+                self.refreshContextIfNeeded(session)
+
+                let snapshot = self.recorder.snapshot()
+                let windowStart = min(session.stabilizer.committedSampleOffset, snapshot.count)
+                // Wait for at least ~0.45s in the active window and ~0.22s of new audio since last pass.
+                guard snapshot.count - windowStart >= 7_200, snapshot.count - lastSampleCount >= 3_500 else { continue }
+                lastSampleCount = snapshot.count
+
+                // Transient errors are fine: the final pass handles the full clip.
+                guard let raw = try? await self.speechEngine.transcribe(
+                    samples: Array(snapshot[windowStart...]),
+                    language: pipeline.language,
+                    prompt: pipeline.prompt,
+                    trimSilence: pipeline.trimSilence
+                ) else { continue }
+                guard !Task.isCancelled, self.recordingSession === session else { return }
+                guard !session.userInterfered, self.frontmostPID == session.targetPID else { continue }
+
+                // Don't stream partial voice commands into the text box.
+                if pipeline.voiceCommandsEnabled && VoiceCommandEngine.looksLikeCommandPrefix(
+                    raw,
+                    hasRecentDictation: self.recentInsertion(for: session.targetPID) != nil
+                ) {
                     continue
                 }
 
-                let snap = self.recorder.snapshot()
-                let windowStart = self.stabilizer.committedSampleOffset
-                let windowLen = snap.count - windowStart
-                // Wait for at least ~0.45s in the active window and ~0.22s of new audio since last pass.
-                guard windowLen >= 7_200, snap.count - lastSampleCount >= 3_500 else { continue }
-                lastSampleCount = snap.count
+                let cleaned = pipeline.cleanLive(raw)
+                let stabilized = session.stabilizer.update(windowHypothesis: cleaned)
+                session.stabilizer.commitWindowIfLong(totalSamples: snapshot, currentWindowText: cleaned)
 
-                let windowSamples = windowStart > 0 ? Array(snap[windowStart...]) : snap
-
-                do {
-                    let raw = try await self.speechEngine.transcribe(
-                        samples: windowSamples,
-                        language: language,
-                        prompt: fullPrompt.isEmpty ? nil : fullPrompt,
-                        trimSilence: trimSilence
-                    )
-                    guard !Task.isCancelled, self.phase == .recording else { return }
-                    if let expectedPID,
-                       NSWorkspace.shared.frontmostApplication?.processIdentifier != expectedPID {
-                        continue
-                    }
-
-                    // Don't stream partial voice commands into the text box.
-                    if voiceCommandsEnabled && VoiceCommandEngine.looksLikeCommandPrefix(raw, hasRecentDictation: hasRecent) {
-                        continue
-                    }
-
-                    var processed = self.vocabulary.applyReplacements(to: raw)
-                    if phoneticEnabled {
-                        processed = PhoneticVocabularyMatcher.apply(
-                            to: processed,
-                            vocabularyTerms: vocabTerms,
-                            contextIdentifiers: codeIdents
-                        )
-                    }
-                    let ruleCleaned = RuleBasedCleanup.clean(
-                        processed,
-                        removeFillers: removeFillers,
-                        resolveSelfCorrections: resolveSelfCorrections
-                    )
-                    let stabilized = self.stabilizer.update(windowHypothesis: ruleCleaned)
-                    self.stabilizer.commitWindowIfLong(
-                        totalSamples: snap,
-                        currentWindowText: ruleCleaned
-                    )
-
-                    let formatted = ContextFormatter.format(
-                        stabilized,
-                        context: context,
-                        enableSmartSpacing: smartSpacing,
-                        enablePerAppStyle: perAppStyle,
-                        protectedWords: protectedWords
-                    )
-
-                    guard formatted != self.lastStreamedText else { continue }
-                    let previous = self.lastStreamedText
-                    self.lastStreamedText = formatted
-                    await self.injector.applyLiveDiff(from: previous, to: formatted)
-                } catch {
-                    // Ignore cancellation or transient live pass errors; final pass handles the full clip.
-                }
+                // Line breaks wait for the final pass so a preview never sends a message early.
+                let singleLine = stabilized.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+                let formatted = pipeline.format(singleLine, context: session.context)
+                guard formatted != session.streamedText else { continue }
+                let previous = session.streamedText
+                session.streamedText = formatted
+                await self.injector.applyLiveDiff(from: previous, to: formatted)
             }
         }
     }
 
+    /// Re-reads the text before the caret if an earlier dictation has landed since recording started.
+    private func refreshContextIfNeeded(_ session: DictationSession) {
+        guard session.needsFreshContext, session.streamedText.isEmpty else { return }
+        session.needsFreshContext = false
+        session.context = session.context.updating(
+            textBeforeCursor: FocusedTextField.textBeforeCaret(limit: 64)
+        )
+    }
+
     private func finishRecordingAndTranscribe() {
-        liveStreamTask?.cancel()
-        liveStreamTask = nil
-        speechEngine.cancelCurrent()
-
-        let alreadyStreamed = lastStreamedText
-        lastStreamedText = ""
-        let finalStabilizer = stabilizer
-        stabilizer.reset()
-
-        let elapsed = recordingStartedAt.map { Date().timeIntervalSince($0) } ?? 0
-        recordingStartedAt = nil
+        guard let session = recordingSession else {
+            stateMachine.markTranscriptionFinished()
+            syncPhase()
+            return
+        }
+        recordingSession = nil
+        trailingSession = session
+        session.liveTask?.cancel()
+        session.duration = Date().timeIntervalSince(session.startedAt)
         audioLevel = 0
+
+        // Without live text or a selection to replace, follow the user to the app they released the key in.
+        let frontmostPID = frontmostPID
+        if session.streamedText.isEmpty && !session.isRewrite && session.targetPID != frontmostPID {
+            session.targetPID = frontmostPID
+            session.needsFreshContext = true
+        }
 
         if settings.enableSoundEffects {
             soundFeedback.play(.stop)
         }
 
-        phase = .transcribing
-        pillMode = .transcribing
-        pillController.show(mode: .transcribing)
+        let previous = pendingSessions.last?.finalTask
+        pendingSessions.append(session)
+        syncPhase()
 
-        let context = activeContext
-        let expectedPID = targetAppPID
-        let rewriteMode = isRewriteSession
-        let language = settings.language
-        let trimSilence = settings.enableVADTrimming
-        let insertionMode = settings.insertionMode
-        let keepClipboard = settings.keepClipboard
-        let autoLearn = settings.autoLearnCorrections
-        let autoLearnWindow = settings.autoLearnWindowSeconds
-        let cleanupConfig = settings.cleanupConfig
-        let smartSpacing = settings.enableSmartSpacing
-        let perAppStyle = settings.enablePerAppStyle
-        let phoneticEnabled = settings.enablePhoneticMatching
-        let voiceCommandsEnabled = settings.enableVoiceCommands
-        let recentDictation = recentInsertedText(for: expectedPID)
-        let recentWasPaste = lastInsertedViaPaste
-
-        var promptParts: [String] = []
-        let vocabPrompt = vocabulary.buildWhisperPrompt(basePrompt: settings.prompt)
-        if !vocabPrompt.isEmpty { promptParts.append(vocabPrompt) }
-        let contextHints = (settings.enableContextPrompt && context.bundleID != Bundle.main.bundleIdentifier)
-            ? context.promptHints
-            : []
-        if !contextHints.isEmpty { promptParts.append(contextHints.joined(separator: ", ")) }
-        let fullPrompt = promptParts.joined(separator: ", ")
-
-        let extraPromptTerms = settings.prompt
-            .split(separator: ",")
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-        // Only pass user-configured vocabulary (never window titles) to LLM cleanup,
-        // and only when a similar word actually appears in the transcript.
-        let vocabTerms = vocabulary.entries.map(\.replacement) + extraPromptTerms
-        let codeIdents = (settings.enableDevContext && context.bundleID != Bundle.main.bundleIdentifier)
-            ? context.codeIdentifiers
-            : []
-        let protectedWords = Set((vocabTerms + contextHints + codeIdents).map { $0.lowercased() })
-
-        transcriptionTask?.cancel()
-        transcriptionTask = Task { [weak self] in
-            guard let self else { return }
-
+        session.finalTask = Task { @MainActor [weak self] in
             // Brief 160ms trailing capture buffer so final syllables spoken right as the key
             // is released finish arriving through CoreAudio before stopping the recorder.
             try? await Task.sleep(for: .milliseconds(160))
-            guard !Task.isCancelled, self.phase == .transcribing else {
-                self.recorder.stopAndDiscard()
+            guard let self, !session.isCancelled else { return }
+            if self.trailingSession === session {
+                self.captureTrailingAudio(of: session)
                 self.mediaDucking.resumeIfPausedByUs()
-                return
             }
-
-            let samples = self.recorder.stop()
-            self.mediaDucking.resumeIfPausedByUs()
-
-            guard !samples.isEmpty else {
-                self.finishIdle()
-                if alreadyStreamed.isEmpty {
-                    self.showNotice("No audio captured (check mic)")
-                }
-                return
-            }
-
-            let tailOffset = min(finalStabilizer.committedSampleOffset, samples.count)
-            let tailSamples = tailOffset > 0 ? Array(samples[tailOffset...]) : samples
-
-            do {
-                let tailRaw = tailSamples.isEmpty
-                    ? ""
-                    : try await self.speechEngine.transcribe(
-                        samples: tailSamples,
-                        language: language,
-                        prompt: fullPrompt.isEmpty ? nil : fullPrompt,
-                        trimSilence: trimSilence
-                    )
-                guard !Task.isCancelled, self.phase == .transcribing else { return }
-                let rawText = finalStabilizer.combineWithFinalTail(tailRaw)
-
-                let stillSameApp = expectedPID == nil
-                    || NSWorkspace.shared.frontmostApplication?.processIdentifier == expectedPID
-
-                guard !rawText.isEmpty else {
-                    if !alreadyStreamed.isEmpty && stillSameApp {
-                        await self.injector.applyLiveDiff(from: alreadyStreamed, to: "")
-                    }
-                    self.finishIdle()
-                    return
-                }
-
-                // Select + Speak Rewrite Mode.
-                if rewriteMode, let selected = context.selectedText, !selected.isEmpty {
-                    guard TextCleanupEngine.hasUsableLLM(config: cleanupConfig) else {
-                        self.finishIdle()
-                        self.showNotice("Set up AI Cleanup in Settings to use Rewrite")
-                        return
-                    }
-                    let instruction = self.vocabulary.applyReplacements(to: rawText)
-                    if let rewritten = await TextCleanupEngine.rewrite(
-                        selectedText: selected,
-                        instruction: instruction,
-                        style: context.styleProfile,
-                        config: cleanupConfig
-                    ), !rewritten.isEmpty {
-                        guard !Task.isCancelled, self.phase == .transcribing else { return }
-                        self.finishIdle()
-                        self.injector.insert(rewritten, mode: insertionMode, keepClipboard: keepClipboard)
-                        self.recordInserted(
-                            text: rewritten,
-                            appPID: expectedPID,
-                            viaPaste: insertionMode != .unicodeTyping
-                        )
-                        self.showNotice("Rewritten · say \"undo that\" to revert")
-                        self.history.append(
-                            TranscriptRecord(
-                                text: rewritten,
-                                durationSeconds: elapsed,
-                                appName: context.appName,
-                                wasRewrite: true
-                            )
-                        )
-                        return
-                    } else {
-                        guard !Task.isCancelled, self.phase == .transcribing else { return }
-                        self.finishIdle()
-                        self.showNotice("Rewrite failed · check AI Cleanup settings")
-                        return
-                    }
-                }
-
-                // Intent-based Voice Commands (natural phrasing, offline + optional LLM routing).
-                if voiceCommandsEnabled,
-                   let commandIntent = await VoiceCommandEngine.resolve(
-                       transcript: rawText,
-                       lastDictation: recentDictation,
-                       cleanupConfig: cleanupConfig
-                   ) {
-                    guard !Task.isCancelled, self.phase == .transcribing else { return }
-                    if !alreadyStreamed.isEmpty && stillSameApp {
-                        await self.injector.applyLiveDiff(from: alreadyStreamed, to: "")
-                    }
-                    await self.executeVoiceCommand(
-                        commandIntent,
-                        recentDictation: recentDictation,
-                        recentWasPaste: recentWasPaste,
-                        context: context,
-                        expectedPID: expectedPID,
-                        elapsed: elapsed,
-                        vocabTerms: vocabTerms,
-                        codeIdents: codeIdents,
-                        protectedWords: protectedWords,
-                        phoneticEnabled: phoneticEnabled,
-                        smartSpacing: smartSpacing,
-                        perAppStyle: perAppStyle,
-                        insertionMode: insertionMode,
-                        keepClipboard: keepClipboard,
-                        cleanupConfig: cleanupConfig
-                    )
-                    return
-                }
-
-                // Voice snippet exact match.
-                if let snippetExpansion = self.snippets.match(transcript: rawText) {
-                    self.finishIdle()
-                    if !alreadyStreamed.isEmpty && stillSameApp {
-                        await self.injector.applyLiveDiff(from: alreadyStreamed, to: snippetExpansion)
-                        self.recordInserted(text: snippetExpansion, appPID: expectedPID, viaPaste: false)
-                    } else {
-                        self.injector.insert(snippetExpansion, mode: insertionMode, keepClipboard: keepClipboard)
-                        self.recordInserted(
-                            text: snippetExpansion,
-                            appPID: expectedPID,
-                            viaPaste: insertionMode != .unicodeTyping
-                        )
-                    }
-                    self.history.append(
-                        TranscriptRecord(
-                            text: snippetExpansion,
-                            durationSeconds: elapsed,
-                            appName: context.appName
-                        )
-                    )
-                    return
-                }
-
-                // Standard dictation pipeline: dictionary -> phonetic/dev match -> cleanup -> dictionary -> phonetic/dev match -> context spacing/style.
-                var dictApplied = self.vocabulary.applyReplacements(to: rawText)
-                if phoneticEnabled {
-                    dictApplied = PhoneticVocabularyMatcher.apply(
-                        to: dictApplied,
-                        vocabularyTerms: vocabTerms,
-                        contextIdentifiers: codeIdents
-                    )
-                }
-                let cleaned = await TextCleanupEngine.cleanup(
-                    dictApplied,
-                    style: context.styleProfile,
-                    vocabularyTerms: vocabTerms,
-                    config: cleanupConfig
-                )
-                guard !Task.isCancelled, self.phase == .transcribing else { return }
-
-                var postDict = self.vocabulary.applyReplacements(to: cleaned)
-                if phoneticEnabled {
-                    postDict = PhoneticVocabularyMatcher.apply(
-                        to: postDict,
-                        vocabularyTerms: vocabTerms,
-                        contextIdentifiers: codeIdents
-                    )
-                }
-                let finalText = ContextFormatter.format(
-                    postDict,
-                    context: context,
-                    enableSmartSpacing: smartSpacing,
-                    enablePerAppStyle: perAppStyle,
-                    protectedWords: protectedWords
-                )
-
-                self.finishIdle()
-
-                guard !finalText.isEmpty else {
-                    if !alreadyStreamed.isEmpty && stillSameApp {
-                        await self.injector.applyLiveDiff(from: alreadyStreamed, to: "")
-                    }
-                    return
-                }
-
-                if !alreadyStreamed.isEmpty && stillSameApp {
-                    await self.injector.applyLiveDiff(from: alreadyStreamed, to: finalText)
-                    if keepClipboard {
-                        let pb = NSPasteboard.general
-                        pb.clearContents()
-                        pb.setString(finalText, forType: .string)
-                    }
-                    self.recordInserted(text: finalText, appPID: expectedPID, viaPaste: false)
-                } else {
-                    self.injector.insert(finalText, mode: insertionMode, keepClipboard: keepClipboard)
-                    self.recordInserted(
-                        text: finalText,
-                        appPID: expectedPID,
-                        viaPaste: insertionMode != .unicodeTyping
-                    )
-                }
-
-                self.history.append(
-                    TranscriptRecord(
-                        text: finalText,
-                        durationSeconds: elapsed,
-                        appName: context.appName
-                    )
-                )
-
-                if autoLearn {
-                    let learnTarget = finalText.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let handleLearned: @MainActor (DetectedCorrection) -> Void = { [weak self] correction in
-                        guard let self else { return }
-                        self.learner.cancel()
-                        self.keyboardLearner.cancel()
-                        self.vocabulary.add(
-                            spoken: correction.spoken,
-                            replacement: correction.replacement,
-                            source: .learned
-                        )
-                        self.showNotice("Learned: \(correction.spoken) → \(correction.replacement)")
-                    }
-                    self.learner.observePostInsertion(
-                        insertedText: learnTarget,
-                        windowSeconds: autoLearnWindow,
-                        onLearned: handleLearned
-                    )
-                    self.keyboardLearner.arm(
-                        insertedText: learnTarget,
-                        windowSeconds: autoLearnWindow,
-                        onLearned: handleLearned
-                    )
-                }
-            } catch WhisperEngineError.cancelled {
-                // Already reset by abortEverything().
-            } catch {
-                guard !Task.isCancelled else { return }
-                self.finishIdle()
-                self.showNotice("Transcription failed")
-            }
+            await self.process(session, after: previous)
+            self.finish(session)
         }
     }
 
-    private func executeVoiceCommand(
-        _ intent: VoiceCommandIntent,
-        recentDictation: String?,
-        recentWasPaste: Bool,
-        context: AppContextSnapshot,
-        expectedPID: pid_t?,
-        elapsed: TimeInterval,
-        vocabTerms: [String],
-        codeIdents: [String],
-        protectedWords: Set<String>,
-        phoneticEnabled: Bool,
-        smartSpacing: Bool,
-        perAppStyle: Bool,
-        insertionMode: TextInsertionMode,
-        keepClipboard: Bool,
-        cleanupConfig: CleanupConfig
+    private func captureTrailingAudio(of session: DictationSession) {
+        session.samples = recorder.stop()
+        trailingSession = nil
+    }
+
+    private func finish(_ session: DictationSession) {
+        guard let index = pendingSessions.firstIndex(where: { $0 === session }) else { return }
+        pendingSessions.remove(at: index)
+        stateMachine.markTranscriptionFinished()
+        syncPhase()
+        if let notice = session.notice {
+            showNotice(notice)
+        }
+    }
+
+    // MARK: - Processing
+
+    private func process(_ session: DictationSession, after previous: Task<Void, Never>?) async {
+        let pipeline = session.pipeline
+        let samples = session.samples ?? []
+        guard !samples.isEmpty else {
+            if session.streamedText.isEmpty { session.notice = "No audio captured (check mic)" }
+            return
+        }
+
+        let tail = Array(samples[min(session.stabilizer.committedSampleOffset, samples.count)...])
+        let rawText: String
+        do {
+            let rawTail = tail.isEmpty ? "" : try await speechEngine.transcribe(
+                samples: tail,
+                language: pipeline.language,
+                prompt: pipeline.prompt,
+                trimSilence: pipeline.trimSilence
+            )
+            rawText = session.stabilizer.combineWithFinalTail(rawTail)
+        } catch {
+            session.notice = "Transcription failed"
+            return
+        }
+
+        // Insert in the order things were said, and never on top of an unfinished edit.
+        await previous?.value
+        await injector.waitForPendingEdits()
+        guard !session.isCancelled else { return }
+        if frontmostPID == session.targetPID {
+            refreshContextIfNeeded(session)
+        }
+
+        guard !rawText.isEmpty else {
+            _ = await eraseStreamedText(of: session)
+            return
+        }
+
+        // Select + Speak Rewrite Mode.
+        if session.isRewrite, let selected = session.context.selectedText {
+            await rewriteSelection(selected, instruction: pipeline.correct(rawText), session: session)
+            return
+        }
+
+        // Intent-based Voice Commands (natural phrasing, offline + optional LLM routing).
+        if pipeline.voiceCommandsEnabled {
+            let recent = recentInsertion(for: session.targetPID)
+            let intent = await VoiceCommandEngine.resolve(
+                transcript: rawText,
+                lastDictation: recent?.text,
+                cleanupConfig: pipeline.cleanupConfig
+            )
+            guard !session.isCancelled else { return }
+            if let intent {
+                await executeVoiceCommand(intent, session: session)
+                return
+            }
+        }
+
+        // Voice snippet exact match.
+        if let expansion = snippets.match(transcript: rawText) {
+            await deliver(expansion, session: session)
+            return
+        }
+
+        // Standard dictation pipeline: dictionary -> cleanup -> dictionary -> context spacing/style.
+        let outcome = await pipeline.clean(rawText, style: session.context.styleProfile)
+        guard !session.isCancelled else { return }
+        reportCleanupFailure(outcome, session: session)
+
+        let finalText = pipeline.format(outcome.text, context: session.context)
+        guard !finalText.isEmpty else {
+            _ = await eraseStreamedText(of: session)
+            return
+        }
+        if await deliver(finalText, session: session), settings.autoLearnCorrections {
+            watchForCorrections(to: finalText)
+        }
+    }
+
+    /// Says once that the local LLM isn't working, instead of silently degrading or nagging every time.
+    private func reportCleanupFailure(_ outcome: CleanupOutcome, session: DictationSession) {
+        guard session.pipeline.cleanupConfig.backend == .localLLM else { return }
+        if outcome.usedFallback && !didReportCleanupFailure {
+            session.notice = "Local LLM unavailable · used basic cleanup"
+        }
+        didReportCleanupFailure = outcome.usedFallback
+    }
+
+    /// Whether live text can be edited by counting backspaces from the caret.
+    private func canEditStreamedText(of session: DictationSession) -> Bool {
+        frontmostPID == session.targetPID
+            && (!session.userInterfered || caretFollows(session.streamedText))
+    }
+
+    private func caretFollows(_ text: String) -> Bool {
+        FocusedTextField.textBeforeCaret(limit: text.utf16.count) == text
+    }
+
+    /// Removes the live preview. Returns false if that is no longer safe.
+    private func eraseStreamedText(of session: DictationSession) async -> Bool {
+        guard !session.streamedText.isEmpty else { return frontmostPID == session.targetPID }
+        guard canEditStreamedText(of: session) else { return false }
+        let streamed = session.streamedText
+        session.streamedText = ""
+        await injector.applyLiveDiff(from: streamed, to: "")
+        return true
+    }
+
+    /// Puts `text` in the target field and records it in the history. If the user has moved on, copies
+    /// it instead of typing over something else. Returns whether it was inserted.
+    @discardableResult
+    private func deliver(
+        _ text: String,
+        session: DictationSession,
+        replacing replaced: String = "",
+        wasRewrite: Bool = false
+    ) async -> Bool {
+        record(text, session: session, wasRewrite: wasRewrite)
+
+        guard frontmostPID == session.targetPID else {
+            copyInstead(text, session: session, reason: "App changed")
+            return false
+        }
+        let pipeline = session.pipeline
+        if session.streamedText.isEmpty {
+            let method = await injector.insert(
+                text,
+                mode: pipeline.insertionMode,
+                keepClipboard: pipeline.keepClipboard
+            )
+            recentInsertion = RecentInsertion(
+                text: text, replaced: replaced, appPID: session.targetPID, method: method
+            )
+            return true
+        }
+        guard canEditStreamedText(of: session) else {
+            copyInstead(text, session: session, reason: "Field changed while dictating")
+            return false
+        }
+        let streamed = session.streamedText
+        session.streamedText = ""
+        await replaceAtCaret(streamed, with: text, session: session, restoring: replaced)
+        return true
+    }
+
+    private func replaceAtCaret(
+        _ old: String,
+        with new: String,
+        session: DictationSession,
+        restoring replaced: String
     ) async {
+        await injector.applyLiveDiff(
+            from: old,
+            to: new,
+            allowPaste: session.pipeline.insertionMode != .unicodeTyping,
+            finalClipboard: session.pipeline.keepClipboard ? new : nil
+        )
+        recentInsertion = RecentInsertion(
+            text: new, replaced: replaced, appPID: session.targetPID, method: .typing
+        )
+    }
+
+    private func copyInstead(_ text: String, session: DictationSession, reason: String) {
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(text.trimmingCharacters(in: .whitespaces), forType: .string)
+        session.notice = "\(reason) · text copied to clipboard"
+    }
+
+    private func record(_ text: String, session: DictationSession, wasRewrite: Bool) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        history.append(
+            TranscriptRecord(
+                text: trimmed,
+                durationSeconds: session.duration,
+                appName: session.context.appName,
+                wasRewrite: wasRewrite
+            )
+        )
+    }
+
+    private func watchForCorrections(to finalText: String) {
+        let target = finalText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let handleLearned: @MainActor (DetectedCorrection) -> Void = { [weak self] correction in
+            guard let self else { return }
+            self.learner.cancel()
+            self.keyboardLearner.cancel()
+            let isRule = correction.isSafeAsRule
+            self.vocabulary.add(
+                spoken: isRule ? correction.spoken : nil,
+                replacement: correction.replacement,
+                source: .learned
+            )
+            self.showNotice(
+                isRule
+                    ? "Learned: \(correction.spoken) → \(correction.replacement)"
+                    : "Learned: \(correction.replacement)"
+            )
+        }
+        let window = settings.autoLearnWindowSeconds
+        learner.observePostInsertion(insertedText: target, windowSeconds: window, onLearned: handleLearned)
+        keyboardLearner.arm(insertedText: target, windowSeconds: window, onLearned: handleLearned)
+    }
+
+    private func rewriteSelection(_ selected: String, instruction: String, session: DictationSession) async {
+        let config = session.pipeline.cleanupConfig
+        guard TextCleanupEngine.hasUsableLLM(config: config) else {
+            session.notice = "Set up AI Cleanup in Settings to use Rewrite"
+            return
+        }
+        let rewritten = await TextCleanupEngine.rewrite(
+            selectedText: selected,
+            instruction: instruction,
+            style: session.context.styleProfile,
+            config: config
+        )
+        guard !session.isCancelled else { return }
+        guard let rewritten, !rewritten.isEmpty else {
+            session.notice = "Rewrite failed · check AI Cleanup settings"
+            return
+        }
+        if await deliver(rewritten, session: session, replacing: selected, wasRewrite: true) {
+            session.notice = "Rewritten · say \"undo that\" to revert"
+        }
+    }
+
+    // MARK: - Voice Commands
+
+    private func recentInsertion(for pid: pid_t?) -> RecentInsertion? {
+        guard let recent = recentInsertion,
+              recent.appPID == pid,
+              Date().timeIntervalSince(recent.insertedAt) <= 90 else {
+            return nil
+        }
+        return recent
+    }
+
+    /// Longest text edited with individual backspaces.
+    private static let maxKeystrokeEdit = 600
+
+    /// Replaces the last dictation with `text` ("" to remove it). Returns false if that isn't safe.
+    private func replaceRecent(
+        _ recent: RecentInsertion,
+        with text: String,
+        session: DictationSession,
+        restoring replaced: String
+    ) async -> Bool {
+        guard recent.isUntouched || caretFollows(recent.text) else { return false }
+
+        if recent.method != .paste && recent.text.count <= Self.maxKeystrokeEdit {
+            await replaceAtCaret(recent.text, with: text, session: session, restoring: replaced)
+        } else {
+            await injector.sendUndo()
+            if !text.isEmpty {
+                try? await Task.sleep(for: .milliseconds(40))
+                let method = await injector.insert(
+                    text,
+                    mode: session.pipeline.insertionMode,
+                    keepClipboard: session.pipeline.keepClipboard
+                )
+                recentInsertion = RecentInsertion(
+                    text: text, replaced: replaced, appPID: session.targetPID, method: method
+                )
+            }
+        }
+        if text.isEmpty { recentInsertion = nil }
+        return true
+    }
+
+    private func executeVoiceCommand(_ intent: VoiceCommandIntent, session: DictationSession) async {
+        let pipeline = session.pipeline
+        // Commands act on whatever is focused, so stop if that is no longer where they were spoken.
+        guard await eraseStreamedText(of: session) else {
+            session.notice = "Command ignored · field changed"
+            return
+        }
+        let recent = recentInsertion(for: session.targetPID)
+        let movedNotice = "Text changed since · nothing was edited"
+
         switch intent {
         case .undoLast:
-            finishIdle()
-            if let recent = recentDictation, !recentWasPaste, recent.count <= 600 {
-                await injector.deleteBackward(count: recent.count)
-            } else {
-                injector.sendUndo()
+            guard let recent else {
+                await injector.sendUndo()
+                session.notice = "Sent Undo"
+                return
             }
-            clearRecentInserted()
-            showNotice("Undid last dictation")
+            // A paste is undone with ⌘Z, which also brings back what it replaced.
+            let original = recent.method == .paste ? "" : recent.replaced
+            guard await replaceRecent(recent, with: original, session: session, restoring: "") else {
+                session.notice = movedNotice
+                return
+            }
+            recentInsertion = nil
+            session.notice = "Undid last dictation"
 
         case .replaceLast(let newText):
-            var dictApplied = vocabulary.applyReplacements(to: newText)
-            if phoneticEnabled {
-                dictApplied = PhoneticVocabularyMatcher.apply(
-                    to: dictApplied,
-                    vocabularyTerms: vocabTerms,
-                    contextIdentifiers: codeIdents
-                )
+            guard let recent else {
+                session.notice = "Nothing recent to replace"
+                return
             }
-            let cleaned = await TextCleanupEngine.cleanup(
-                dictApplied,
-                style: context.styleProfile,
-                vocabularyTerms: vocabTerms,
-                config: cleanupConfig
-            )
-            guard !Task.isCancelled, phase == .transcribing else { return }
-            var postDict = vocabulary.applyReplacements(to: cleaned)
-            if phoneticEnabled {
-                postDict = PhoneticVocabularyMatcher.apply(
-                    to: postDict,
-                    vocabularyTerms: vocabTerms,
-                    contextIdentifiers: codeIdents
-                )
-            }
-            let formatted = ContextFormatter.format(
-                postDict,
-                context: context,
-                enableSmartSpacing: false,
-                enablePerAppStyle: perAppStyle,
-                protectedWords: protectedWords
-            )
-            finishIdle()
+            let outcome = await pipeline.clean(newText, style: session.context.styleProfile)
+            guard !session.isCancelled else { return }
+            reportCleanupFailure(outcome, session: session)
+            let formatted = pipeline.format(outcome.text, context: session.context, atCaret: false)
             guard !formatted.isEmpty else { return }
-
-            let leadingSpace = (recentDictation?.hasPrefix(" ") == true) && !formatted.hasPrefix(" ") ? " " : ""
-            let finalReplacement = leadingSpace + formatted
-
-            if let recent = recentDictation, !recentWasPaste, recent.count <= 600 {
-                await injector.applyLiveDiff(from: recent, to: finalReplacement)
-                recordInserted(text: finalReplacement, appPID: expectedPID, viaPaste: false)
-            } else {
-                injector.sendUndo()
-                try? await Task.sleep(for: .milliseconds(40))
-                injector.insert(finalReplacement, mode: insertionMode, keepClipboard: keepClipboard)
-                recordInserted(
-                    text: finalReplacement,
-                    appPID: expectedPID,
-                    viaPaste: insertionMode != .unicodeTyping
-                )
-            }
-            history.append(
-                TranscriptRecord(
-                    text: finalReplacement.trimmingCharacters(in: .whitespacesAndNewlines),
-                    durationSeconds: elapsed,
-                    appName: context.appName,
-                    wasRewrite: true
-                )
-            )
-            showNotice("Replaced last dictation")
+            await replaceRecent(recent, withEdited: formatted, session: session, notice: "Replaced last dictation")
 
         case .rewriteLast(let instruction):
-            guard let recent = recentDictation, !recent.isEmpty else {
-                finishIdle()
-                showNotice("Nothing recent to rewrite")
+            guard let recent else {
+                session.notice = "Nothing recent to rewrite"
                 return
             }
-            guard TextCleanupEngine.hasUsableLLM(config: cleanupConfig) else {
-                finishIdle()
-                showNotice("Set up AI Cleanup in Settings to rewrite")
+            guard TextCleanupEngine.hasUsableLLM(config: pipeline.cleanupConfig) else {
+                session.notice = "Set up AI Cleanup in Settings to rewrite"
                 return
             }
-            let leadingSpace = recent.hasPrefix(" ") ? " " : ""
-            let sourceText = recent.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard let rewritten = await TextCleanupEngine.rewrite(
-                selectedText: sourceText,
+            let rewritten = await TextCleanupEngine.rewrite(
+                selectedText: recent.text.trimmingCharacters(in: .whitespacesAndNewlines),
                 instruction: instruction,
-                style: context.styleProfile,
-                config: cleanupConfig
-            ), !rewritten.isEmpty else {
-                guard !Task.isCancelled, phase == .transcribing else { return }
-                finishIdle()
-                showNotice("Rewrite failed · check AI Cleanup settings")
+                style: session.context.styleProfile,
+                config: pipeline.cleanupConfig
+            )
+            guard !session.isCancelled else { return }
+            guard let rewritten, !rewritten.isEmpty else {
+                session.notice = "Rewrite failed · check AI Cleanup settings"
                 return
             }
-            guard !Task.isCancelled, phase == .transcribing else { return }
-            finishIdle()
-
-            let finalReplacement = leadingSpace + rewritten
-            if !recentWasPaste, recent.count <= 600 {
-                await injector.applyLiveDiff(from: recent, to: finalReplacement)
-                recordInserted(text: finalReplacement, appPID: expectedPID, viaPaste: false)
-            } else {
-                injector.sendUndo()
-                try? await Task.sleep(for: .milliseconds(40))
-                injector.insert(finalReplacement, mode: insertionMode, keepClipboard: keepClipboard)
-                recordInserted(
-                    text: finalReplacement,
-                    appPID: expectedPID,
-                    viaPaste: insertionMode != .unicodeTyping
-                )
-            }
-            history.append(
-                TranscriptRecord(
-                    text: rewritten,
-                    durationSeconds: elapsed,
-                    appName: context.appName,
-                    wasRewrite: true
-                )
+            await replaceRecent(
+                recent,
+                withEdited: rewritten,
+                session: session,
+                notice: "Rewritten · say \"undo that\" to revert"
             )
-            showNotice("Rewritten · say \"undo that\" to revert")
 
         case .deleteLastWord:
-            finishIdle()
-            injector.deleteLastWord()
-            clearRecentInserted()
-            showNotice("Deleted last word")
+            await injector.deleteLastWord()
+            recentInsertion = nil
+            session.notice = "Deleted last word"
 
         case .deleteLastSentence:
-            finishIdle()
-            let count: Int
-            if let before = context.textBeforeCursor, !before.isEmpty {
-                count = TextInjector.lastSentenceLength(in: before)
-            } else if let recent = recentDictation {
-                count = recent.count
-            } else {
-                count = 0
+            guard let count = lastSentenceLength(recent: recent) else {
+                session.notice = "No sentence found to delete"
+                return
             }
-            if count > 0 && count <= 600 {
-                await injector.deleteBackward(count: count)
-            } else {
-                injector.sendUndo()
-            }
-            clearRecentInserted()
-            showNotice("Deleted last sentence")
+            await injector.deleteBackward(count: count)
+            recentInsertion = nil
+            session.notice = "Deleted last sentence"
 
         case .selectLast:
-            finishIdle()
-            if let recent = recentDictation, !recent.isEmpty, recent.count <= 600 {
-                await injector.selectBackward(count: recent.count)
-                showNotice("Selected last dictation")
-            } else {
-                showNotice("Nothing recent to select")
+            guard let recent, recent.text.count <= Self.maxKeystrokeEdit,
+                  recent.isUntouched || caretFollows(recent.text) else {
+                session.notice = "Nothing recent to select"
+                return
             }
+            await injector.selectBackward(count: recent.text.count)
+            // The caret now covers the text, so counting backspaces from it would be wrong.
+            recentInsertion?.isUntouched = false
+            session.notice = "Selected last dictation"
 
         case .selectLastSentence:
-            finishIdle()
-            let count: Int
-            if let before = context.textBeforeCursor, !before.isEmpty {
-                count = TextInjector.lastSentenceLength(in: before)
-            } else if let recent = recentDictation {
-                count = recent.count
-            } else {
-                count = 0
+            guard let count = lastSentenceLength(recent: recent) else {
+                session.notice = "No sentence found to select"
+                return
             }
-            if count > 0 && count <= 600 {
-                await injector.selectBackward(count: count)
-                showNotice("Selected last sentence")
-            } else {
-                showNotice("No sentence found to select")
-            }
+            await injector.selectBackward(count: count)
+            recentInsertion?.isUntouched = false
+            session.notice = "Selected last sentence"
 
         case .insertBullet(let payload):
-            let prefix: String
-            if let before = context.textBeforeCursor,
-               !before.isEmpty,
-               !before.hasSuffix("\n") {
-                prefix = "\n- "
-            } else {
-                prefix = "- "
-            }
+            let before = session.context.textBeforeCursor ?? ""
+            let prefix = before.isEmpty || before.hasSuffix("\n") ? "- " : "\n- "
             var body = ""
             if let payload, !payload.isEmpty {
-                var processed = vocabulary.applyReplacements(to: payload)
-                if phoneticEnabled {
-                    processed = PhoneticVocabularyMatcher.apply(
-                        to: processed,
-                        vocabularyTerms: vocabTerms,
-                        contextIdentifiers: codeIdents
-                    )
-                }
-                let cleaned = await TextCleanupEngine.cleanup(
-                    processed,
-                    style: context.styleProfile,
-                    vocabularyTerms: vocabTerms,
-                    config: cleanupConfig
-                )
-                guard !Task.isCancelled, phase == .transcribing else { return }
-                body = vocabulary.applyReplacements(to: cleaned)
-                if phoneticEnabled {
-                    body = PhoneticVocabularyMatcher.apply(
-                        to: body,
-                        vocabularyTerms: vocabTerms,
-                        contextIdentifiers: codeIdents
-                    )
-                }
+                let outcome = await pipeline.clean(payload, style: session.context.styleProfile)
+                guard !session.isCancelled else { return }
+                reportCleanupFailure(outcome, session: session)
+                body = outcome.text
             }
-            let finalText = prefix + body
-            finishIdle()
-            injector.insert(finalText, mode: insertionMode, keepClipboard: keepClipboard)
-            recordInserted(
-                text: finalText,
-                appPID: expectedPID,
-                viaPaste: insertionMode != .unicodeTyping
-            )
-            if !body.isEmpty {
-                history.append(
-                    TranscriptRecord(
-                        text: finalText.trimmingCharacters(in: .whitespacesAndNewlines),
-                        durationSeconds: elapsed,
-                        appName: context.appName
-                    )
-                )
-            }
+            await deliver(prefix + body, session: session)
 
         case .insertNewParagraph:
-            finishIdle()
-            let text = "\n\n"
-            injector.insert(text, mode: insertionMode, keepClipboard: keepClipboard)
-            recordInserted(text: text, appPID: expectedPID, viaPaste: insertionMode != .unicodeTyping)
+            await deliver("\n\n", session: session)
         }
     }
 
-    private func finishIdle() {
-        stateMachine.markTranscriptionFinished()
-        phase = .idle
-        isRewriteSession = false
-        targetAppPID = nil
-        pillMode = .hidden
-        pillController.hide()
+    /// Swaps the last dictation for edited text, keeping its leading space, once the LLM is done.
+    private func replaceRecent(
+        _ recent: RecentInsertion,
+        withEdited edited: String,
+        session: DictationSession,
+        notice: String
+    ) async {
+        let text = (recent.text.hasPrefix(" ") && !edited.hasPrefix(" ") ? " " : "") + edited
+        record(text, session: session, wasRewrite: true)
+
+        guard frontmostPID == session.targetPID else {
+            copyInstead(text, session: session, reason: "App changed")
+            return
+        }
+        // Read again: the user may have typed while the LLM was working.
+        guard let current = recentInsertion, current.text == recent.text,
+              await replaceRecent(current, with: text, session: session, restoring: recent.text) else {
+            copyInstead(text, session: session, reason: "Text changed")
+            return
+        }
+        session.notice = notice
     }
 
-    private func abortEverything(playSound: Bool) {
-        liveStreamTask?.cancel()
-        liveStreamTask = nil
-        let streamedToErase = lastStreamedText
-        lastStreamedText = ""
-        let expectedPID = targetAppPID
-        targetAppPID = nil
+    /// Characters from the caret back to the start of the last sentence, if short enough to edit.
+    private func lastSentenceLength(recent: RecentInsertion?) -> Int? {
+        let count: Int
+        if let before = FocusedTextField.textBeforeCaret(limit: Self.maxKeystrokeEdit), !before.isEmpty {
+            count = TextInjector.lastSentenceLength(in: before)
+        } else if let recent, recent.isUntouched {
+            count = TextInjector.lastSentenceLength(in: recent.text)
+        } else {
+            return nil
+        }
+        return count > 0 && count <= Self.maxKeystrokeEdit ? count : nil
+    }
 
+    // MARK: - Cancelling
+
+    /// Drops the current recording while earlier dictations keep processing.
+    private func discardRecording() {
+        if let session = recordingSession {
+            recordingSession = nil
+            cancel(session)
+            recorder.stopAndDiscard()
+        }
+        mediaDucking.resumeIfPausedByUs()
+        audioLevel = 0
+        syncPhase()
+    }
+
+    private func abortEverything() {
+        let wasRecording = recordingSession != nil
+        let sessions = pendingSessions + [recordingSession].compactMap { $0 }
+        recordingSession = nil
+        trailingSession = nil
+        pendingSessions = []
+
+        sessions.forEach(cancel)
         recorder.stopAndDiscard()
         mediaDucking.resumeIfPausedByUs()
-        speechEngine.cancelCurrent()
-        transcriptionTask?.cancel()
-        transcriptionTask = nil
-        recordingStartedAt = nil
-        isRewriteSession = false
         audioLevel = 0
-        phase = .idle
-        pillMode = .hidden
-        pillController.hide()
+        syncPhase()
 
-        if !streamedToErase.isEmpty,
-           expectedPID == nil || NSWorkspace.shared.frontmostApplication?.processIdentifier == expectedPID {
-            Task { @MainActor in
-                await self.injector.applyLiveDiff(from: streamedToErase, to: "")
-            }
-        }
-        if playSound && settings.enableSoundEffects {
+        if wasRecording && settings.enableSoundEffects {
             soundFeedback.play(.cancel)
         }
     }
 
-    private func showNotice(_ message: String) {
+    private func cancel(_ session: DictationSession) {
+        session.isCancelled = true
+        session.liveTask?.cancel()
+        session.finalTask?.cancel()
+        Task { @MainActor in
+            _ = await self.eraseStreamedText(of: session)
+        }
+    }
+
+    // MARK: - Status
+
+    /// Brings the published phase and the pill in line with the state machine.
+    private func syncPhase() {
+        phase = stateMachine.phase
+        hotkeyMonitor.setDictationActive(phase != .idle)
+        switch phase {
+        case .recording:
+            setPill(recordingSession?.isRewrite == true ? .rewriting : .listening)
+        case .transcribing:
+            setPill(.transcribing)
+        case .idle:
+            setPill(.hidden)
+        }
+    }
+
+    private func setPill(_ mode: PillMode) {
         noticeTask?.cancel()
-        pillMode = .notice(message)
-        pillController.show(mode: .notice(message))
+        guard pillMode != mode else { return }
+        pillMode = mode
+        if mode == .hidden {
+            pillController.hide()
+        } else {
+            pillController.show(mode: mode)
+        }
+    }
+
+    private func showNotice(_ message: String) {
+        // The waveform is more important than a message while the user is speaking.
+        guard phase != .recording else { return }
+        setPill(.notice(message))
         noticeTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(2.2))
             guard let self, !Task.isCancelled else { return }
-            if case .notice = self.pillMode {
-                self.pillMode = .hidden
-                self.pillController.hide()
-            }
+            self.syncPhase()
         }
     }
 }

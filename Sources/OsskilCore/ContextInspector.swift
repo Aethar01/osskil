@@ -34,6 +34,21 @@ public struct AppContextSnapshot: Sendable {
     /// Resolved local project directory for the active `.code` window, if detected.
     public let projectDirectory: String?
 
+    /// Copy with fresh caret text, for when an earlier dictation landed after this was captured.
+    public func updating(textBeforeCursor: String?) -> AppContextSnapshot {
+        AppContextSnapshot(
+            appName: appName,
+            bundleID: bundleID,
+            windowTitle: windowTitle,
+            styleProfile: styleProfile,
+            textBeforeCursor: textBeforeCursor,
+            selectedText: nil,
+            isSingleLineField: isSingleLineField,
+            codeIdentifiers: codeIdentifiers,
+            projectDirectory: projectDirectory
+        )
+    }
+
     public init(
         appName: String = "",
         bundleID: String = "",
@@ -186,6 +201,7 @@ public enum DeveloperContextExtractor {
     }
 
     /// Walks up from `localPath` to find the nearest project root directory (bounded to 6 levels).
+    /// Returns nil outside a project, so a terminal sitting in `~` never triggers a home folder scan.
     public static func findProjectRoot(from localPath: String) -> String? {
         var isDir: ObjCBool = false
         guard FileManager.default.fileExists(atPath: localPath, isDirectory: &isDir) else {
@@ -196,9 +212,10 @@ public enum DeveloperContextExtractor {
         if !isDir.boolValue {
             dirURL.deleteLastPathComponent()
         }
-        let initialDir = dirURL.path
+        let home = FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL.path
 
         for _ in 0..<6 {
+            if dirURL.standardizedFileURL.path == home { return nil }
             for marker in projectMarkers {
                 let candidate = dirURL.appendingPathComponent(marker).path
                 if FileManager.default.fileExists(atPath: candidate) {
@@ -212,7 +229,7 @@ public enum DeveloperContextExtractor {
             dirURL = parent
         }
 
-        return initialDir
+        return nil
     }
 
     /// Performs a fast, bounded scan of project filenames (max 120 entries, depth <= 3, 15s cache).
@@ -226,6 +243,8 @@ public enum DeveloperContextExtractor {
         var seen = Set<String>()
         var identifiers: [String] = []
         let fm = FileManager.default
+        // Runs as recording starts, so large repositories must not hold it up.
+        let deadline = now.addingTimeInterval(0.05)
 
         func walk(_ url: URL, depth: Int) {
             guard depth <= 3, identifiers.count < maxFiles else { return }
@@ -236,7 +255,7 @@ public enum DeveloperContextExtractor {
             ) else { return }
 
             for item in items {
-                guard identifiers.count < maxFiles else { return }
+                guard identifiers.count < maxFiles, Date() < deadline else { return }
                 let name = item.lastPathComponent
                 if ignoredDirectories.contains(name) { continue }
 
@@ -304,6 +323,9 @@ public enum ContextInspector {
         guard Permissions.isAccessibilityTrusted else {
             return AppContextSnapshot(appName: appName, bundleID: bundleID, styleProfile: style)
         }
+
+        // An unresponsive app would otherwise block each query for up to 6 seconds.
+        AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 0.3)
 
         let focusedWindow = front.flatMap { focusedWindowElement(pid: $0.processIdentifier) }
         let windowTitle = focusedWindow.flatMap { stringAttribute(of: $0, attribute: kAXTitleAttribute as CFString) } ?? ""
@@ -461,6 +483,8 @@ public enum ContextFormatter {
         // Preserve acronyms (API, CLI, URL) and camelCase/PascalCase (SwiftUI, GitHub).
         if firstWord.dropFirst().contains(where: { $0.isUppercase }) { return text }
         if protectedWords.contains(firstWord.lowercased()) { return text }
+        // Keep names and places ("Sarah", "London"), which aren't words in lowercase.
+        guard CommonWords.isCommon(firstWord) else { return text }
 
         return firstChar.lowercased() + text.dropFirst()
     }
