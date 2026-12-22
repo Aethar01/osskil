@@ -150,6 +150,16 @@ public final class WhisperEngine: @unchecked Sendable {
         }
     }
 
+    /// Frees the model, waiting for any running transcription to stop.
+    func unloadModelAndWait() {
+        queue.sync {
+            guard let ctx = context else { return }
+            whisper_free(ctx)
+            context = nil
+            loadedModelPath = nil
+        }
+    }
+
     public func unloadModel() async {
         await withCheckedContinuation { continuation in
             queue.async {

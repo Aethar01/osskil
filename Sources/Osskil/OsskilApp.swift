@@ -6,6 +6,7 @@ import SwiftUI
 final class AppDelegate: NSObject, NSApplicationDelegate {
     var onLaunchComplete: (() -> Void)?
     var onReopen: (() -> Void)?
+    var onTerminate: (() -> Void)?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApplication.shared.setActivationPolicy(.accessory)
@@ -18,6 +19,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         onReopen?()
         return true
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        onTerminate?()
     }
 
     /// Registers a minimal Edit + Window menu so standard shortcuts (⌘C, ⌘V, ⌘A, ⌘Z, ⌘W, ⌘Q)
@@ -94,6 +99,9 @@ struct OsskilApp: App {
             } else if missingModel {
                 settingsWindow.show(controller: controller, tab: .models)
             }
+        }
+        appDelegate.onTerminate = { [weak controller] in
+            controller?.shutDown()
         }
         appDelegate.onReopen = { [weak controller] in
             guard let controller else { return }

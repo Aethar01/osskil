@@ -279,6 +279,13 @@ public final class DictationController: ObservableObject {
         }
     }
 
+    /// Stops everything and frees the speech model. Call right before the app exits.
+    public func shutDown() {
+        cancelDictation()
+        hotkeyMonitor.stop()
+        speechEngine.unloadAllAndWait()
+    }
+
     public func copyRecord(_ record: TranscriptRecord) {
         let pb = NSPasteboard.general
         pb.clearContents()

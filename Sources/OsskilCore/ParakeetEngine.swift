@@ -107,6 +107,16 @@ public final class ParakeetEngine: @unchecked Sendable {
         }
     }
 
+    /// Frees the model, waiting for any running transcription to stop.
+    func unloadModelAndWait() {
+        queue.sync {
+            guard let ctx = context else { return }
+            parakeet_free(ctx)
+            context = nil
+            loadedModelPath = nil
+        }
+    }
+
     public func unloadModel() async {
         await withCheckedContinuation { continuation in
             queue.async {
@@ -207,6 +217,13 @@ public final class SpeechEngine: @unchecked Sendable {
     public func unloadAll() async {
         await whisper.unloadModel()
         await parakeet.unloadModel()
+    }
+
+    /// Blocking version for app termination. ggml aborts the process on exit if a model is still
+    /// loaded on the GPU.
+    public func unloadAllAndWait() {
+        whisper.unloadModelAndWait()
+        parakeet.unloadModelAndWait()
     }
 
     public func transcribe(
